@@ -2831,6 +2831,7 @@ button.page-nav-top:hover{background:var(--panel2);border-color:var(--accent);co
             <div>上游按 24 小时窗口给每个账号、每个模型配额；预算 = 撞线账号在窗口内用量的平均值（上游不给这个数字，只能撞线时反推），已用从各账号自己的重置时刻起算。没有撞线记录（或记录已过期）的组合按最近 24 小时保守估计（标「按 24h 估算」）。</div>
             <div style="margin-top:4px">撞线后窗口记账在撞线时刻截断，恢复时刻起的新窗口重新记账（旧窗口用量不计入本窗口的已用；两段相加的总量看「各账号用量透视与模型消耗分布」）。按模型的总剩余 = 可用组的剩余之和，冷却/用完的组记 0、不拉低别的组。昨天或今天没消耗过的模型不参与统计（预算样本仍保留并标「未参与」）。</div>
             <div style="margin-top:4px"><em id="remainingUsageWindow" style="font-style:normal"></em></div>
+            <div id="remainingNoBudgetNotice" style="display:none;margin-top:6px;color:var(--warn)"></div>
           </div>
           <div style="font-size:12px;color:var(--dim)" id="remainingUsageSummary">-</div>
         </div>
@@ -5869,6 +5870,9 @@ async function loadSettings(showToast){
       concurrency_limit: parseInt(k.concurrency_limit || 0, 10) || 0,
       rate_limit_rpm: parseInt(k.rate_limit_rpm || 0, 10) || 0,
       credit_limit: parseFloat(k.credit_limit || 0) || 0,
+      // 已用积分由服务端从 usage.jsonl 折出来；null = 读不到（显示为「—」），
+      // 与额度判定那边「读不到 ≠ 0」的语义保持一致。
+      credit_used: (typeof k.credit_used === 'number') ? k.credit_used : null,
       enabled: k.enabled !== false,
       created_at: k.created_at || '',
       _editing: false,
@@ -6424,9 +6428,33 @@ function renderKeyRows(){
     const rpmBadge = (row.rate_limit_rpm && row.rate_limit_rpm > 0)
       ? '<span class="badge s mini" style="font-size:11px">' + row.rate_limit_rpm + ' 次/分</span>'
       : '';
-    const creditBadge = (row.credit_limit && row.credit_limit > 0)
-      ? '<span class="badge s mini" style="font-size:11px">额度 ' + row.credit_limit + ' 积分</span>'
-      : '';
+    // 已用积分：有额度时连额度一起画（「已用 / 上限」+ 进度条），没设额度就只
+    // 报已用——额度是 0 = 不限，但「这个 Key 一共烧了多少」仍然是操作员最想
+    // 在分发 Key 时看到的数。读不到日志时 credit_used 是 null，显示「—」而
+    // 不是 0.00：那两件事在额度判定里是不同语义，面板也不能混。
+    const usedVal = (typeof row.credit_used === 'number') ? row.credit_used : null;
+    const limitVal = (row.credit_limit && row.credit_limit > 0) ? row.credit_limit : 0;
+    const usedText = usedVal == null ? '—' : usedVal.toFixed(2);
+    let creditBadge = '';
+    if (limitVal > 0) {
+      const pct = usedVal == null ? null : Math.max(0, Math.min(100, usedVal * 100 / limitVal));
+      const barColor = pct == null ? 'var(--dim)'
+        : (pct >= 90 ? 'var(--bad)' : (pct >= 70 ? 'var(--warn)' : 'var(--accent2)'));
+      creditBadge = '<span class="badge s mini" style="font-size:11px'
+        + (pct != null && pct >= 90 ? ';color:var(--bad)' : '') + '" title="'
+        + esc('累计已用 ' + usedText + ' / 上限 ' + limitVal + ' 积分；这是这个 Key 一生可用的总量，不会按天重置')
+        + '">额度 ' + usedText + ' / ' + limitVal + ' 积分'
+        + (pct == null ? '' : ' · ' + pct.toFixed(1) + '%') + '</span>';
+      if (pct != null) {
+        creditBadge += '<span style="display:inline-block;width:90px;height:5px;background:var(--panel2);'
+          + 'border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle">'
+          + '<span style="display:block;height:100%;width:' + pct + '%;background:' + barColor + '"></span></span>';
+      }
+    } else if (usedVal != null && usedVal > 0) {
+      creditBadge = '<span class="badge s mini" style="font-size:11px" title="'
+        + esc('累计已用 ' + usedText + ' 积分；这个 Key 没有设积分额度（0 = 不限）')
+        + '">已用 ' + usedText + ' 积分 · 不限</span>';
+    }
     const modelBadge = (Array.isArray(row.models) && row.models.length)
       ? '<span class="badge s" style="font-size:11px">限 ' + esc(modelPatternsText(row.models)) + '</span>'
       : '';
@@ -6567,6 +6595,7 @@ function addApiKeyRow(){
       concurrency_limit: 0,
     rate_limit_rpm: 0,
     credit_limit: 0,
+    credit_used: null,   // 新行还没有任何用量；保存后由 /settings 回填
     enabled: true,
     masked: '',
     _editing: true
@@ -7559,6 +7588,24 @@ function renderRemainingUsage(data){
   const winEm = document.getElementById('remainingUsageWindow');
   if(winEm){
     winEm.textContent = data ? ('窗口 ' + (data.window_seconds / 3600) + 'h') : '';
+  }
+  // 一条预算样本都没有时，把「为什么这里是空的」直接说出来。
+  // 码道的上游 429 是 ModelArts.81114（TPM，分钟级）和 TM.00001041（并发会话
+  // 已满），没有 6004 那种「窗口用满、带重置墙钟」的答复；而按 (账号 × 模型)
+  // 的预算只能从 6004 的撞线样本反推（撞线那一刻往前 24h 的用量）。没有样本
+  // 就没有分母，这一整块的「剩余」都只能是「—」。
+  // 以前这里只显示「暂无预算样本：等某个账号把某个模型的窗口用满后自动出现」，
+  // 那句话在码道上是不可能兑现的——等一个永远不会来的错误码。现在直接写明。
+  const noticeEl = document.getElementById('remainingNoBudgetNotice');
+  if(noticeEl){
+    const noBudget = !budgets.some(b => b.active !== false && Number(b.avg) > 0);
+    noticeEl.style.display = noBudget ? '' : 'none';
+    noticeEl.textContent = noBudget
+      ? '当前没有任何预算样本，因此下面所有「估算剩余」都是 —：这套估算只能从'
+        + '「上游把某个账号的某个模型 24h 窗口用满并回 6004（带重置时刻）」的撞线里'
+        + '反推分母。码道目前只回分钟级 TPM 限流（ModelArts.81114）和账号并发已满'
+        + '（TM.00001041），不产生这种样本。窗口内已用一列仍然准确，可以直接当用量看。'
+      : '';
   }
   // 预算样本与按模型总剩余并成同一个徽章：同一个 (区域, 模型) 的两个指标
   // （预算来自撞线样本；总剩余 = 可用组的剩余之和，冷却/已满记 0、只加不减），

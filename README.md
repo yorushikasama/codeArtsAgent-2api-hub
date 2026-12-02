@@ -71,7 +71,7 @@ python tests/run_all.py            # 全部套件
 python tests/run_all.py realm      # 只跑名字里含 realm 的
 ```
 
-- **111 个套件：88 个 Python + 23 个 JS**；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
+- **112 个套件：89 个 Python + 23 个 JS**；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
 - 面板页的源码按域拆在 `dashboard_src/`（11 个片段：样式 / i18n / 面板脚本
   按域 4 段 / 数据看板页等），`dashboard.html` 由
   `python scripts/build_dashboard.py` 纯拼接生成（无模板、无压缩、无依赖）；
@@ -229,6 +229,10 @@ export ANTHROPIC_AUTH_TOKEN="你在看板设置中添加的 API Key"
 
 积分额度是**累计总量**、不按天重置——把 Key 交出去要防的就是「这个人一共能花掉多少」。
 已用量从 `usage.jsonl` 增量累加，重启后自动续算；改额度立即生效，填 `0` 即解除。
+**设置页的每个 Key 卡片直接显示「已用 / 上限」和进度条**（数值来自同一份增量累加器，
+`/settings` 的 `credit_used` 字段）；没设额度的 Key 也会显示已用多少，因为「这把 Key
+一共烧了多少」是分发时最该看的数，而不只是额度判定。读不到用量日志时该字段是 `null`、
+面板显示「—」，与「0.00」区分开。
 `count_tokens` 这类纯本地计算不打上游、不产生用量，**不占**这三道额度。
 读用量日志失败时按「放行 + 告警」处理，不会因为一次 I/O 抖动就把所有 Key 停掉。
 

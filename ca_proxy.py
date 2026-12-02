@@ -2465,6 +2465,17 @@ def runtime_settings_view():
             "source": entry.get("source") or "panel",
             "created_at": entry.get("created_at") or "",
         })
+    # 已用积分：额度判定的分母就在手边，不给出来操作员只能从数据看板另找，
+    # 而且只有有流量的 Key 才出现在那张表里（额度是 0 的 Key 用满也看不出来）。
+    # 读不到日志时整批是 None，面板显示「—」—— 与额度判定那边同一套语义，
+    # 绝不把「读不到」画成「0.00」。
+    try:
+        used = ca_usage.key_credit_totals([e["id"] for e in keys])
+    except Exception as exc:      # noqa: BLE001 —— 用量读不出不该让设置页 500
+        log("key credit totals unavailable for the settings view: %s" % exc)
+        used = {}
+    for entry in keys:
+        entry["credit_used"] = used.get(entry["id"])
     # Deleted keys are read-only history: the secret is gone, so the panel can
     # only list them (name and dates) and must not offer a copy button.
     deleted_keys = []

@@ -121,6 +121,27 @@ check('空载荷给出空状态', tbody.innerHTML.includes('暂无数据'), tbod
 check('空载荷时预算条说明来源',
       budgetsEl.innerHTML.includes('暂无预算样本'), budgetsEl.innerHTML);
 
+// 一条预算样本都没有时，必须直说「为什么这里是空的」。码道上这个区块会一直是
+// 空的：预算只能从 6004 撞线（窗口用满 + 重置墙钟）反推，而码道只回分钟级
+// TPM 限流（81114）和并发已满（1041）。旧的占位文案「等某个账号把窗口用满后
+// 自动出现」在码道上永远不会兑现，等于让人等一个不会来的错误码。
+const noticeEl = document.getElementById('remainingNoBudgetNotice');
+if(noticeEl){
+  check('没有预算样本时显示「为什么是空的」',
+        noticeEl.style.display !== 'none' && noticeEl.textContent.includes('6004'),
+        noticeEl.textContent);
+  check('说明里点明码道只回 81114 / 1041',
+        noticeEl.textContent.includes('81114') && noticeEl.textContent.includes('00001041'),
+        noticeEl.textContent);
+  api.renderRemainingUsage({window_seconds: 86400,
+                            budgets: [{realm: ROW_REALM, model: 'deepseek-v4.1-flash',
+                                       avg: 200000000, min: 190000000,
+                                       max: 200000000, n: 4}],
+                            rows: [row({})]});
+  check('有预算样本后说明收起来', noticeEl.style.display === 'none',
+        noticeEl.style.display);
+}
+
 // 载荷没变就不重画：TTL 内同一份载荷会连着命中几轮轮询，每轮重写三十行
 // innerHTML 是白付的解析与布局。用哨兵验证——同一载荷再来一次时 DOM 不动，
 // 换了载荷才重画。

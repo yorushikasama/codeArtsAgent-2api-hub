@@ -171,6 +171,37 @@ class KeyCreditTotalTests(unittest.TestCase):
     def test_missing_log_is_zero_not_an_error(self):
         self.assertAlmostEqual(ca_usage.key_credit_total("k1"), 0.0)
 
+    def test_totals_answers_a_batch_in_one_fold(self):
+        """面板的 Key 列表一次要问好几把；一批与逐把必须同数，且只折一次。"""
+        self._write([self._row("k1", 5.0), self._row("k2", 9.0),
+                     self._row("k1", 2.5), self._row("k3", 0)])
+        batch = ca_usage.key_credit_totals(["k1", "k2", "k3", "never-seen"])
+        self.assertAlmostEqual(batch["k1"], 7.5)
+        self.assertAlmostEqual(batch["k2"], 9.0)
+        self.assertAlmostEqual(batch["k3"], 0.0)
+        self.assertAlmostEqual(batch["never-seen"], 0.0)
+        for k_id, value in batch.items():
+            self.assertAlmostEqual(value, ca_usage.key_credit_total(k_id))
+
+    def test_totals_reports_unreadable_as_none_not_zero(self):
+        """读不到日志时整批是 None：面板不能把「读不到」画成 0.00。"""
+        ca_usage.bind(usage_log=lambda: os.path.join(self.dir, "nope", "x.jsonl"))
+        original = ca_usage._key_credit_advance
+
+        def boom():
+            return False
+        ca_usage._key_credit_advance = boom
+        try:
+            batch = ca_usage.key_credit_totals(["k1", "k2"])
+        finally:
+            ca_usage._key_credit_advance = original
+            ca_usage.bind(usage_log=lambda: self.log)
+        self.assertEqual(batch, {"k1": None, "k2": None})
+
+    def test_totals_of_nothing_is_empty(self):
+        self.assertEqual(ca_usage.key_credit_totals([]), {})
+        self.assertEqual(ca_usage.key_credit_totals(None), {})
+
 
 class KeyCreditQuotaTests(unittest.TestCase):
     """额度判定：超了拒、没超放、读不到放行但要留痕。"""

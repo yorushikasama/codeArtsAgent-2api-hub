@@ -4098,6 +4098,22 @@ def key_credit_total(key_id):
         return float(_key_credit_state["credits"].get(k_id) or 0.0)
 
 
+def key_credit_totals(key_ids):
+    """{key_id: 累计积分}，一次折进日志给整张 Key 列表用。
+
+    面板要同时显示好几把 Key 的已用量，逐把调 ``key_credit_total`` 会每把都
+    走一次增量折（锁 + 两回 stat + 读尾段）。这里折一次、按 id 取一批，
+    代价与只查一把几乎相同。返回 None 的语义同 ``key_credit_total``：读不到
+    时整批都给 None，调用方据此显示「—」而不是「0」。
+    """
+    wanted = [str(k) for k in (key_ids or ()) if k]
+    with _key_credit_lock:
+        if not _key_credit_advance():
+            return {k: None for k in wanted}
+        credits = _key_credit_state["credits"]
+        return {k: float(credits.get(k) or 0.0) for k in wanted}
+
+
 def key_credit_reset():
     """丢开累加器（测试用）。"""
     with _key_credit_lock:

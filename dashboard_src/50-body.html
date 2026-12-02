@@ -342,6 +342,7 @@
             <div>上游按 24 小时窗口给每个账号、每个模型配额；预算 = 撞线账号在窗口内用量的平均值（上游不给这个数字，只能撞线时反推），已用从各账号自己的重置时刻起算。没有撞线记录（或记录已过期）的组合按最近 24 小时保守估计（标「按 24h 估算」）。</div>
             <div style="margin-top:4px">撞线后窗口记账在撞线时刻截断，恢复时刻起的新窗口重新记账（旧窗口用量不计入本窗口的已用；两段相加的总量看「各账号用量透视与模型消耗分布」）。按模型的总剩余 = 可用组的剩余之和，冷却/用完的组记 0、不拉低别的组。昨天或今天没消耗过的模型不参与统计（预算样本仍保留并标「未参与」）。</div>
             <div style="margin-top:4px"><em id="remainingUsageWindow" style="font-style:normal"></em></div>
+            <div id="remainingNoBudgetNotice" style="display:none;margin-top:6px;color:var(--warn)"></div>
           </div>
           <div style="font-size:12px;color:var(--dim)" id="remainingUsageSummary">-</div>
         </div>
