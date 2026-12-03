@@ -60,13 +60,19 @@ check("内置目录在 PromptCenter 那台主机上",
 #   · 限时福利 4 个全 404/429 → 被判「不在推理入口注册」，其实是限流不是不支持
 #   · glm-5.3 连续 400 且响应体为空 → 被判「真的不通」，其实它只收 stream=true
 # 所以不只钉「谁在清单里」，还要把这两个判据本身钉住。
-check("清单 9 个模型（12 减掉 3 个纯福利模型）",
-      len(C.CHAT_MODELS) == 9
+check("清单 10 个模型（12 减掉 3 个纯福利模型，加 -1017 兜底）",
+      len(C.CHAT_MODELS) == 10
       and "deepseek-v4.1-flash" in C.CHAT_MODELS
       and "GLM-5.2" in C.CHAT_MODELS
       and "glm-5.3" in C.CHAT_MODELS
-      and "kimi-k3" in C.CHAT_MODELS,
+      and "kimi-k3" in C.CHAT_MODELS
+      and "deepseek-v4.1-flash-1017" in C.CHAT_MODELS,
       C.CHAT_MODELS)
+# deepseek-v4.1-flash-1017 进种子表不是为了「多一个可选模型」，而是因为它
+# 同时是 Responses 入口的兜底默认模型：没带 model 的请求必须能立刻被认出来，
+# 不能等 `refresh_model_limits` 把目录拉回来（TTL 1h，首个请求根本等不到）。
+check("兜底默认模型在种子表里（首轮目录之前就要认得）",
+      "deepseek-v4.1-flash-1017" in C.CHAT_MODELS, C.CHAT_MODELS)
 # kimi-k3 是 2026-10-23 才补的：上游内置目录里有、`display_enabled=true`，
 # 但没进这张表 —— 表现不是「少一个可选模型」，而是请求被判成「不是码道模型」
 # 掉进 WorkBuddy 池，只配码道账号的部署回 503，报错和模型名毫无关系。
@@ -144,10 +150,11 @@ check("未定价时倍率是 None 而不是 0",
       norm[1]["creditRatio"] is None, norm[1])
 check("routable 由 BUILTIN_UNROUTABLE 决定",
       all(m["routable"] is True for m in norm), norm[2])
-# 集合本身当前是空的：清单里 11 个模型实测全通。留个断言钉住「现在是空的」，
-# 以后真出现不通的模型时这条会失败、提醒更新注释里的说明。
-check("当前没有已知不通的内置模型", C.BUILTIN_UNROUTABLE == set(),
-      C.BUILTIN_UNROUTABLE)
+# 上游下架不进 BUILTIN_UNROUTABLE —— 那由「种子表服从上游目录」自动处理
+# （见该常量的注释与下面 known_models 那组用例）。这里只钉住它是空的，防止
+# 有人又把某个名字硬塞进来当黑名单用。
+check("上游下架不用黑名单，集合保持为空",
+      C.BUILTIN_UNROUTABLE == frozenset(), C.BUILTIN_UNROUTABLE)
 check("分类与描述带出",
       norm[0]["category"] == "文本生成" and norm[0]["provider"] == "zhipu", norm[0])
 # 上下文窗口：上游 /v1/model/builtin 不给这两个值，改用实测表兜底
@@ -364,7 +371,20 @@ wrapped = P.codearts_model_entry(_META)
 check("包装后 owned_by 是 codearts", wrapped.get("owned_by") == "codearts", wrapped)
 check("包装后带出分组", wrapped.get("group") == C.GROUP_BUILTIN, wrapped)
 
-check("分流判定认得码道模型", P.is_codearts_model("deepseek-v4.1-flash"))
+# 种子表里的名字在没有任何目录信息时也认得（进程刚起、目录还没取到时，
+# 不能连种子模型都判成陌生名字 —— 那会让启动后的第一批请求全部 404）。
+check("分流判定认得码道模型的种子项",
+      P.is_codearts_model("glm-5.3") and P.is_codearts_model("kimi-k3"),
+      C.known_models())
+# 上游下架是**有状态**的判定，不是一张写死的黑名单：只有「上一轮目录里见过、
+# 这一轮不见了」才算下架。直接 import 一张静态表当作「已知不可用」会是错的 ——
+# 上游随时可能把它放回来（2026-12-03 的教训，见 _DROPPED_MODELS 的注释）。
+# 那套状态机的独立用例在下面「上游下架」那一段。
+check("下架判定不靠静态黑名单",
+      C.BUILTIN_UNROUTABLE == frozenset(), C.BUILTIN_UNROUTABLE)
+check("没有目录信息时不误判任何种子模型",
+      P.is_codearts_model("deepseek-v4.1-flash"),
+      C.known_models())
 check("分流判定认得内置那组", P.is_codearts_model("GLM-5.2"))
 check("分流判定不误伤 WorkBuddy 模型", not P.is_codearts_model("hy4-preview-f"))
 check("空模型名不误判", not P.is_codearts_model(""))
@@ -416,6 +436,125 @@ finally:
 check("过期但可续期的会话仍能刷新出模型",
       [m.get("id") for m in _cat_out.get("models") or []]
       == ["deepseek-v4.1-flash"], _cat_out)
+
+
+# ---------------------------------------------------------------------------
+# 上游下架：种子表必须服从目录，但不能靠静态黑名单
+# ---------------------------------------------------------------------------
+#
+# 2026-12-03 线上故障：上游把 deepseek-v4.1-flash 从 builtin 目录里撤了，
+# 网关仍按写死的 CHAT_MODELS 判它「可推理」，请求一路打到上游、拿回
+# **200 + TM.000010051**（流内错误帧），对外就是 502。11-30 有 10 次、
+# 12-03 有 4 次这种 502。
+#
+# 本地 CodeArts 客户端不维护本地白名单，直接拿上游 models 数组当清单；
+# 网关要更保守（目录会抖、可能只回一部分），所以判据做成有状态的：
+# 「目录里见过 → 之后某轮不见」才算下架。
+#
+# 这一组钉住状态机的四个性质，缺任一个都会让线上出问题：
+#   1. 见过之后消失 → 剔除（这是修复本身）
+#   2. 从没见过 → 不剔除（否则首轮/部分目录会把清单清空 → 全站 404）
+#   3. 重新出现 → 恢复（上游上下架是双向的）
+#   4. 目录塌缩 → 这一轮不判下架（分页/灰度异常不能当真）
+
+print()
+print("== 上游下架：种子表服从目录 ==")
+
+
+def _reset_directory_state():
+    C._DROPPED_MODELS.clear()
+    C._DIRECTORY_SEEN.clear()
+    C._reset_model_index()
+
+
+def _seed_in_known(name):
+    return name.lower() in [n.lower() for n in C.known_models()]
+
+
+_SAVED_REGISTRY = (set(C._EXTRA_MODELS), set(C._EXTRA_MODELS_SEEN))
+try:
+    # 1) 先在目录里看到它
+    _reset_directory_state()
+    C.register_builtin_models([
+        {"model_id": "deepseek-v4.1-flash", "enable": True},
+        {"model_id": "glm-5.3", "enable": True},
+        {"model_id": "kimi-k3", "enable": True},
+    ])
+    check("目录里出现过的模型仍可路由",
+          _seed_in_known("deepseek-v4.1-flash"), C.known_models())
+
+    # 2) 下一轮它消失了 → 剔除
+    C.register_builtin_models([
+        {"model_id": "glm-5.3", "enable": True},
+        {"model_id": "kimi-k3", "enable": True},
+    ])
+    check("目录里消失的模型被剔除", not _seed_in_known("deepseek-v4.1-flash"),
+          C.known_models())
+    check("剔除后大小写索引同步失效",
+          C.resolve_model("DEEPSEEK-V4.1-FLASH") != "deepseek-v4.1-flash",
+          C.resolve_model("DEEPSEEK-V4.1-FLASH"))
+    check("没被下架的模型不受影响",
+          _seed_in_known("glm-5.3") and _seed_in_known("kimi-k3"),
+          C.known_models())
+
+    # 3) 上游又放回来了 → 恢复
+    C.register_builtin_models([
+        {"model_id": "deepseek-v4.1-flash", "enable": True},
+        {"model_id": "glm-5.3", "enable": True},
+        {"model_id": "kimi-k3", "enable": True},
+    ])
+    check("上游恢复后重新可路由", _seed_in_known("deepseek-v4.1-flash"),
+          C.known_models())
+
+    # 4) 从没见过的名字 → 绝不剔除（首轮目录只有几条也照样安全）
+    _reset_directory_state()
+    _first_round = C.known_models()
+    C.register_builtin_models([{"model_id": "glm-5.3", "enable": True}])
+    check("首轮目录很短也不会把种子表清空",
+          set(C.known_models()) == set(_first_round),
+          (C.known_models(), _first_round))
+
+    # 5) 空目录这一轮什么都不断言
+    _reset_directory_state()
+    C.register_builtin_models([{"model_id": "glm-5.3", "enable": True}])
+    C.register_builtin_models([])
+    check("空目录不触发下架判定", _seed_in_known("glm-5.3"), C.known_models())
+
+    # 6) 目录塌缩（少于上一轮一半）→ 这一轮不判下架
+    _reset_directory_state()
+    C.register_builtin_models([
+        {"model_id": m, "enable": True}
+        for m in ("glm-5.3", "kimi-k3", "glm-5.3-flash", "kimi-k3.1-pro")
+    ])
+    C.register_builtin_models([{"model_id": "glm-5.3", "enable": True}])
+    check("目录塌缩时不把整张清单打成 404",
+          _seed_in_known("kimi-k3") and _seed_in_known("glm-5.3-flash"),
+          C.known_models())
+
+    # 7) 冷启动：下架早于本次启动（线上 2026-12-03 的真实情形）
+    #    第一轮目录里就没有它，靠「见过之后消失」永远命不中 —— 每次重启都会
+    #    让已下架的模型复活、继续吃 502。所以首轮也要判，但只在目录足够完整时。
+    _reset_directory_state()
+    C.register_builtin_models([
+        {"model_id": m, "enable": True}
+        for m in ("GLM-5.2", "openpangu-2.1-pro", "glm-5.3", "glm-5.3-flash",
+                  "glm-5.2-sft-harmony", "deepseek-v4.1-flash-1017", "kimi-k3",
+                  "kimi-k3.1-pro", "speed")
+    ])
+    check("冷启动时首轮目录里没有的种子模型被剔除",
+          not _seed_in_known("deepseek-v4.1-flash")
+          and not _seed_in_known("Qwen3-VL-235B"),
+          C.known_models())
+    check("冷启动剔除后仍保留目录里真实存在的模型",
+          _seed_in_known("glm-5.3") and _seed_in_known("kimi-k3")
+          and _seed_in_known("deepseek-v4.1-flash-1017"),
+          C.known_models())
+finally:
+    C._EXTRA_MODELS.clear()
+    C._EXTRA_MODELS.update(_SAVED_REGISTRY[0])
+    C._EXTRA_MODELS_SEEN.clear()
+    C._EXTRA_MODELS_SEEN.update(_SAVED_REGISTRY[1])
+    _reset_directory_state()
 
 
 # ---------------------------------------------------------------------------
@@ -811,7 +950,7 @@ try:
     check("收录：缺 enable 字段按启用处理（老目录兼容）",
           "legacy-model" in C.known_models(), C.known_models())
     check("收录：种子表本身不被改写",
-          len(C.CHAT_MODELS) == 9, len(C.CHAT_MODELS))
+          len(C.CHAT_MODELS) == 10, len(C.CHAT_MODELS))
 finally:
     C.builtin_models = _saved_bm
     C.agent_center_agents, C.agent_center_agent_detail = _saved_aa, _saved_ad

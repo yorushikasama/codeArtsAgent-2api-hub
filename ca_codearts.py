@@ -809,7 +809,12 @@ CHAT_MODELS = ("deepseek-v4.1-flash",
                # 不加这一条的后果很隐蔽 —— 清单里没有它，请求会被判成「不是
                # 码道模型」而落到 404「model is not served by this gateway」，
                # 报错和「模型名写错了」长得一模一样，没人猜得到是网关没收录。
-               "kimi-k3")
+               "kimi-k3",
+               # 2026-12-03 补：这一条现在同时是**兜底默认模型**（Responses
+               # 入口没带 model 时用它），必须在首轮目录拉取之前就认得。
+               # 自动收录只覆盖「目录已经到手」之后 —— 进程刚起的头几个请求
+               # 走不到那条路径，写进种子表才能保证默认请求不 404。
+               "deepseek-v4.1-flash-1017")
 
 
 #: 上游目录里 ``enable=true`` 的模型，由 ``refresh_model_limits`` 自动并入。
@@ -833,6 +838,46 @@ _EXTRA_MODELS = set()
 #: 自动收录进来的模型名（供面板/日志区分「种子表」与「上游发现」）。
 _EXTRA_MODELS_SEEN = set()
 
+#: 上游确认不在目录里、因此不再可路由的模型名（规范化小写）。
+#:
+#: 为什么需要它（2026-12-03）：``register_builtin_models`` 一直是**只加不删**
+#: 的增量合并 —— 上游把模型下架，``_EXTRA_MODELS`` 里那条永远留着，
+#: ``known_models()`` 也就永远把它报成「可推理」。于是 ``CHAT_MODELS`` 里的
+#: ``deepseek-v4.1-flash`` 在上游目录消失之后仍被判成可路由，请求一路打到
+#: 上游、拿回 **200 + TM.000010051**「您当前无权调用该模型」，最后以 502 收场
+#: （11-30 有 10 次、12-03 有 4 次这种 502，全是它）。
+#:
+#: 本地 CodeArts 客户端可以参考：它 ``getAllModels()`` 直接拿
+#: ``/PromptCenterService/v1/default/models`` 的 ``models`` 数组当清单，本地
+#: 不维护任何白名单，上游给什么就用什么。网关不能这么激进 —— 目录接口偶尔会
+#: 抖动、也可能只返回一部分，把「这一轮没看到」一律当成「已下架」会让整张清单
+#: 随机缺模型。
+#:
+#: 判据分两种，都必须能命中：
+#:
+#:   1. **见过之后消失**：名字先在目录里出现过（``_DIRECTORY_SEEN``），
+#:      之后某一轮不见了 —— 这是运行期的下架。
+#:   2. **首轮就不在**：进程刚起、第一轮目录里就没有种子表里的某个名字 ——
+#:      这是「下架早于本次启动」的常态（线上 2026-12-03 就是这样：重启之后
+#:      它一次都没出现在目录里）。只靠第 1 条的话，每次重启都会让它复活。
+#:
+#: 为了不误伤「目录只回了一部分」的情况，第 2 条额外要求**目录是完整感**的：
+#: 至少要有 ``_DIRECTORY_MIN_FOR_TRUST`` 条，且没有比上一轮塌缩一半以上。
+#: 测试 fixture 里那种两三条的目录因此不会触发任何下架判定。
+#:
+#: 不看 TTL 的原因：模型下架是低频事件，一旦确认就该一直生效到进程重启 ——
+#: 留过期时间只会让已下架的模型周期性「复活」再吃 502。
+_DROPPED_MODELS = set()
+
+#: 上游目录里**至少出现过一次**的模型名（规范化小写）。见 ``_DROPPED_MODELS``。
+_DIRECTORY_SEEN = set()
+
+#: 目录至少要这么多条，才拿它做「首轮就缺 = 已下架」的判断。
+#:
+#: 上游真实目录 2026-12 是 9 条。取 5 是个保守下界：真目录塌到 5 条以下时
+#: 我们宁可少判一次下架，也不能把整张清单打成空 —— 那会让所有请求 404。
+_DIRECTORY_MIN_FOR_TRUST = 5
+
 #: 模型名集合与大小写索引需一起更新：目录刷新和聊天请求可能并发。
 _MODEL_REGISTRY_LOCK = threading.RLock()
 
@@ -842,17 +887,31 @@ def known_models():
 
     ``is_codearts_model`` / ``resolve_model`` / ``/v1/models`` 都走这里，
     不再直接读 ``CHAT_MODELS`` —— 那会让自动收录形同虚设。
+
+    上游确认下架的模型（``_DROPPED_MODELS``）会被剔除：种子里写着的名字
+    不等于上游还认它（见 ``_DROPPED_MODELS`` 的注释）。
     """
     with _MODEL_REGISTRY_LOCK:
         names = list(CHAT_MODELS)
         for name in sorted(_EXTRA_MODELS):
             if name not in names:
                 names.append(name)
+        dropped = _DROPPED_MODELS
+        if dropped:
+            names = [n for n in names if n.lower() not in dropped]
         return tuple(names)
 
 
 def register_builtin_models(raw_list):
-    """收录 builtin 中启用的模型，并返回本次可展示目录及变更数。"""
+    """收录 builtin 中启用的模型，并返回本次可展示目录及变更数。
+
+    除了把新名字并进 ``_EXTRA_MODELS``，还会维护「上游下架」这一状态：
+    某个名字先在目录里被看到过、之后某一轮不再出现，就记进
+    ``_DROPPED_MODELS``。``known_models`` 拿它剔除已下架的种子项。
+
+    空目录（``raw_list`` 为空）这一轮**什么都不断言**：既不加也不删 ——
+    上游偶尔回空列表，把它当成「所有模型都下架了」会让整条链路瞬间 404。
+    """
     enabled = []
     added = 0
     vision = 0
@@ -878,7 +937,38 @@ def register_builtin_models(raw_list):
             _EXTRA_MODELS_SEEN.add(mid)
             already.add(folded)
             added += 1
-        if added:
+        if enabled:
+            fresh = set(str(raw.get("model_id") or "").strip().lower()
+                        for raw in enabled)
+            # 上游分页/灰度异常时可能只回一部分，那种「没看见」不是下架。
+            # 塌缩判据：新目录少于上一轮的一半。宁可让一个已下架的模型多活
+            # 一轮，也不要让整张清单瞬间空掉（那会把所有请求打成 404）。
+            previous = _DIRECTORY_SEEN
+            collapsed = bool(previous) and len(fresh) * 2 < len(previous)
+            # 两种下架都要判，缺任一种都会在线上漏掉（见 _DROPPED_MODELS）：
+            #
+            #   1. 见过之后消失 —— 运行期下架；
+            #   2. 首轮就不在 —— 下架早于本次启动。线上 2026-12-03 正是这种
+            #      情形：重启之后 deepseek-v4.1-flash 一次都没出现在目录里，
+            #      只靠第 1 条的话每次重启都会让它复活、继续吃 502。
+            #
+            # 第 2 条额外要求目录「看起来是完整的」：条数不少于
+            # _DIRECTORY_MIN_FOR_TRUST。测试 fixture 那种两三条的目录因此
+            # 不会触发任何下架判定（否则种子表会被整个清空）。
+            if not collapsed:
+                _DROPPED_MODELS.update(previous - fresh)
+                if len(fresh) >= _DIRECTORY_MIN_FOR_TRUST:
+                    seeded = set(str(n).lower() for n in tuple(CHAT_MODELS)
+                                 + tuple(_EXTRA_MODELS))
+                    _DROPPED_MODELS.update(seeded - fresh)
+            # 已下架的名字如果这一轮又出现了，说明上游恢复了它 —— 撤销标记，
+            # 否则它会永远 404（上游上下架是双向的，别把状态做成单向开关）。
+            _DROPPED_MODELS.difference_update(fresh)
+            _DIRECTORY_SEEN.update(fresh)
+            # 目录变了就得重建大小写索引 —— 即使这一轮一个都没**新增**。
+            # 只判 ``added`` 的话，「上游下架、名单收缩」这种变化会让
+            # ``resolve_model`` 继续解析到已经被剔除的名字（它的索引是
+            # 另一份缓存，不会跟着 ``known_models`` 一起变）。
             _reset_model_index()
     return enabled, added, vision
 
@@ -950,6 +1040,11 @@ SNAP_HOST = CHAT_HOST
 #: 别急着往里加：曾经把 glm-5.3 放进来过，理由是「连续两次 400 且响应体为空」。
 #: 那是误判 —— glm-5.3 只收 stream=true，非流式才回 400 空响应体（见
 #: chat_body）。**把某个模型加进来之前，先用流式形态复测一遍。**
+#:
+#: **上游下架（从 builtin 目录里消失 / ``enable=false``）不该加到这里** ——
+#: 那种情况由 ``known_models`` 按 ``_LAST_DIRECTORY`` 自动剔除，不需要人工
+#: 维护一份名单。这里的语义是「目录里还有、但推理入口打不通」，只给那种
+#: 目录和推理不一致的疑难情况留位置。
 #: 内置模型的真实上下文/输出上限（2026-10-21 从本机 CodeArts Agent 实测取得）。
 #:
 #: `/v1/model/builtin` 不返回这两个值，网关原来一律兜底成 1,000,000 —— 对
@@ -1035,7 +1130,7 @@ BUILTIN_MODEL_SAMPLING = {
     "openpangu-2.0-pro": (1.0, 0.0),
 }
 
-BUILTIN_UNROUTABLE = set()
+BUILTIN_UNROUTABLE = frozenset()
 
 #: 模型分组。福利（限时福利渠道）已由官方下线，只剩内置一组 —— 留着这个
 #: 常量是因为清单条目、面板与测试都按 ``group`` 字段渲染/断言。
@@ -1050,13 +1145,23 @@ def _model_index():
     收 ``known_models()`` 而不是 ``CHAT_MODELS``：自动收录进 ``_EXTRA_MODELS``
     的模型必须同时能被 ``resolve_model`` 归一，否则「认得了」但「大小写对不上
     / 限值查不到」，等于没收录。
+
+    实测上限表只用来**补限值**，不能让一个被判定下架的名字复活：那张表是
+    静态的（``BUILTIN_MODEL_LIMITS`` 里还留着已经不在上游目录里的
+    ``deepseek-v4.1-flash``），照单全收会让 ``resolve_model`` 继续把它归一成
+    上游真名，于是「已下架」在准入判断里又变成可用 —— 2026-12-03 就是这么
+    让 502 活下来的。所以下架集合在这里也要再过滤一次。
     """
     index = {}
     for name in known_models():
         index.setdefault(str(name).lower(), name)
-    for table in (BUILTIN_MODEL_LIMITS,):
-        for name in table:
-            index.setdefault(str(name).lower(), name)
+    dropped = _DROPPED_MODELS
+    with _MODEL_REGISTRY_LOCK:
+        for table in (BUILTIN_MODEL_LIMITS,):
+            for name in table:
+                if str(name).lower() in dropped:
+                    continue
+                index.setdefault(str(name).lower(), name)
     return index
 
 

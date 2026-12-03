@@ -708,9 +708,13 @@ DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 # Rewrite them to a free target so the client features keep working without
 # spending credits. Override without editing code:
 #   WB_BACKGROUND_MODEL_NAMES="gpt-5.6-terra,gpt-5.6-luna,gpt-5.3-codex"
-#   WB_BACKGROUND_MODEL_TARGET="deepseek-v4.1-flash"
+#   WB_BACKGROUND_MODEL_TARGET="deepseek-v4.1-flash-1017"
+#
+# 2026-12-03：默认目标从 ``deepseek-v4.1-flash`` 换成 ``-1017``。前者已被
+# 上游收回权限（200 + TM.000010051），后台任务以前被改写到它之后全部 502，
+# 而客户端把这些 502 当静默失败 —— 表现是「记忆/建议功能莫名不工作」。
 # ---------------------------------------------------------------------------
-BACKGROUND_MODEL_TARGET = os.environ.get("WB_BACKGROUND_MODEL_TARGET", "deepseek-v4.1-flash")
+BACKGROUND_MODEL_TARGET = os.environ.get("WB_BACKGROUND_MODEL_TARGET", "deepseek-v4.1-flash-1017")
 BACKGROUND_MODEL_NAMES = tuple(
     m.strip().lower()
     for m in os.environ.get(
@@ -2860,6 +2864,23 @@ CODEARTS_OPEN_BUDGET = ca_env.number("CODEARTS_OPEN_BUDGET", 210.0, minimum=1.0)
 CODEARTS_LARGE_BODY_BYTES = 1024 * 1024
 CODEARTS_LARGE_BODY_BUDGET_MULT = 3.0
 
+#: 建连预算的**绝对上限**（秒），不管 body 多大都不越过。
+#:
+#: 上面那句「免得把网关拖到客户端超时之外」原本只是意图，代码里并没有实现：
+#: 3 倍只是**倍数的**上限，2MB 的 body 照样拿到 630 秒。2026-12-03 线上
+#: 实测到后果 —— 同一个 34 张图的超长会话反复重试，两个请求分别卡了
+#: 469s 和 536s 才回 502，客户端（ZCode 4 分钟超时）早就断了，网关还在替
+#: 它占着这个账号的并发名额。修法是把意图写成代码：以客户端超时为界。
+#:
+#: 取 240s 的理由：ZCode 是 4 分钟（实测 346s/405s 那种是更早的客户端）；
+#: 服务端自己再多等下去没有任何收益 —— 超了客户端就不在了，回 502 和回
+#: 空连接对它没区别，而省下的名额能立刻给下一个请求。
+#:
+#: 注意这里**只封顶预算**，不改 ``_write_timeout_for`` 的单次写超时：单次
+#: 尝试该怎么给还是怎么给，只是不让「还能再试一轮」的判断无限续命。
+CODEARTS_OPEN_BUDGET_CEILING = ca_env.number(
+    "CODEARTS_OPEN_BUDGET_CEILING", 240.0, minimum=1.0)
+
 #: 「再来一轮」的**成本估算**里，快速失败的那种算多久（秒）。
 #:
 #: 1041（并发会话满）与 429（TPM/请求数限流）都是上游立刻回的，实测毫秒级；
@@ -4584,17 +4605,25 @@ def _note_vision_rejection(model, code, detail):
 #:   deepseek-v4.1-flash   deepseek-v4.1-flash-1017
 #:   kimi-k3               kimi-k3.1-pro
 #:
-#: 顺序：**deepseek-v4.1-flash 打头**，它是这条通道上最稳的稳态模型；kimi-k3
-#: 系列随后（更新，但换版/权限调整更频繁，2026-11-24 就见过 kimi-k3.1-pro
-#: 回 1051）。保持多候选：一个 1051/超时就换下一个，单点依赖会让贴图功能再次
-#: 整体挂掉。
+#: **2026-12-03 复测：``deepseek-v4.1-flash`` 已被上游收回权限。**
+#: 同一个探针现在回 ``VLM returned empty description`` —— 上游给的是
+#: 200 + ``error_code: TM.000010051``（「您当前无权调用该模型」），不是错误
+#: 状态码，所以它不报错、只给出空描述，在候选表里**排第一却永远轮空**：
+#: 每张图都白花一次往返才退到下一个。它同时已从上游客服端目录消失
+#: （``known_models`` 按目录自动剔除，见 ``ca_codearts._DROPPED_MODELS``）。
+#: 剩余三个候选同时段全部正常出字，所以贴图功能没整体挂掉 —— 但别再把它
+#: 加回来，权限是上游收的，不是我们这边能恢复的。
+#:
+#: 顺序：**deepseek-v4.1-flash-1017 打头**（2026-11-24 与 2026-12-03 两次
+#: 复测都正常，是这条通道上最稳的稳态视觉模型）；kimi-k3 系列随后（更新，
+#: 但换版/权限调整更频繁，2026-11-24 就见过 kimi-k3.1-pro 回 1051）。
+#: 保持多候选：一个 1051/超时就换下一个，单点依赖会让贴图功能再次整体挂掉。
 #:
 #: **判视觉能力别用小图**：曾用 16×16 PNG 测 glm-5.3-flash 得到 "White"，
 #: 误判它不能读图；换 32×32 准确答 "Blue"。小图 / 紧 max_tokens 下的错误答案
 #: 是观测噪声，不是能力证据。
-CODEARTS_VISION_DESCRIBERS = ("deepseek-v4.1-flash",
+CODEARTS_VISION_DESCRIBERS = ("deepseek-v4.1-flash-1017",
                               "kimi-k3",
-                              "deepseek-v4.1-flash-1017",
                               "kimi-k3.1-pro")
 
 #: 转写的提示词。照抄官方那句「结构化描述、包含所有视觉细节」，但补了中文场景
@@ -5176,14 +5205,19 @@ def _codearts_open_budget_for(payload, messages):
     默认 CODEARTS_OPEN_BUDGET（210s ≈ 三次完整尝试）。body 超过 1MB 时
     按倍数放宽 —— 大 body 单次尝试的失败代价更高（写阶段超时就是 127s），
     210s 只够试一次就宣告放弃，没有第二次机会。
+
+    放宽后的结果一律再被 ``CODEARTS_OPEN_BUDGET_CEILING`` 截一次：倍数只
+    决定「相对给多少」，不该让一个卡死的请求无限拖延（见该常量的注释，
+    2026-12-03 线上 536s 那两例）。
     """
     size = _codearts_body_bytes(payload, messages)
     if size < CODEARTS_LARGE_BODY_BYTES:
-        return CODEARTS_OPEN_BUDGET, size
+        return min(CODEARTS_OPEN_BUDGET, CODEARTS_OPEN_BUDGET_CEILING), size
     # 1MB → 2 倍，2MB → 3 倍，往上封顶 3 倍。
     mult = min(CODEARTS_LARGE_BODY_BUDGET_MULT,
                1.0 + float(size) / CODEARTS_LARGE_BODY_BYTES)
-    return CODEARTS_OPEN_BUDGET * mult, size
+    return (min(CODEARTS_OPEN_BUDGET * mult, CODEARTS_OPEN_BUDGET_CEILING),
+            size)
 
 
 def _codearts_request_shape(payload, messages, max_tokens):
@@ -9570,7 +9604,10 @@ class Handler(BaseHTTPRequestHandler):
             "tool_choice": payload.get("tool_choice", "auto"),
             "parallel_tool_calls": payload.get("parallel_tool_calls", True),
         }
-        model = payload.get("model") or "deepseek-v4.1-flash"
+        # 兜底默认模型：必须是**当前真的能推理**的名字。这里写死一个名字，
+        # 就得跟着上游的权限变动一起改 —— 2026-12-03 deepseek-v4.1-flash
+        # 被收回权限后，没带 model 的 Responses 请求会直接 404。
+        model = payload.get("model") or "deepseek-v4.1-flash-1017"
         want_stream = bool(payload.get("stream"))
         log(
             "responses: model=%s stream=%s msgs=%d effort=%r tools=%d/%d custom_tools=%s"

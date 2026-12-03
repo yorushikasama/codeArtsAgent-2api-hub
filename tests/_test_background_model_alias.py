@@ -45,9 +45,24 @@ class BackgroundModelAliasTests(unittest.TestCase):
         return payload
 
     def test_listed_models_are_redirected(self):
+        # 断言的落点用常量而不是字面量：这个默认目标会随上游权限变动而换
+        # （2026-12-03 deepseek-v4.1-flash 被收回权限，换成了 -1017）。写死
+        # 名字只会让这条测试变成「改配置就得改测试」的噪声，而它真正要钉的
+        # 是「清单里的名字都被改写到同一个目标上」。
         for name in ("gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.3-codex"):
             body = self._apply({"model": name, "messages": []})
-            self.assertEqual(body["model"], "deepseek-v4.1-flash")
+            self.assertEqual(body["model"], ca_proxy.BACKGROUND_MODEL_TARGET)
+
+    def test_redirect_target_is_a_routable_model(self):
+        # 目标模型必须是网关当前真的能推理的名字 —— 历史上它是
+        # deepseek-v4.1-flash，上游收回权限后后台任务被改写过去全部 502，
+        # 而客户端把这种 502 当静默失败，表现成「记忆/建议功能莫名不工作」。
+        target = ca_proxy.BACKGROUND_MODEL_TARGET
+        self.assertTrue(
+            ca_proxy._registered_codearts_model(
+                ca_proxy.ca_codearts.resolve_model(target)),
+            "background model target %r is not a routable codearts model"
+            % (target,))
 
     def test_normal_models_are_untouched(self):
         for name in ("deepseek-v4.1-flash", "gpt-6-astra", "glm-5.3"):
@@ -56,7 +71,7 @@ class BackgroundModelAliasTests(unittest.TestCase):
 
     def test_matching_ignores_case_and_whitespace(self):
         body = self._apply({"model": "  GPT-5.6-TERRA "})
-        self.assertEqual(body["model"], "deepseek-v4.1-flash")
+        self.assertEqual(body["model"], ca_proxy.BACKGROUND_MODEL_TARGET)
 
     def test_missing_or_non_string_model_is_left_alone(self):
         self.assertEqual(self._apply({}), {})
@@ -73,7 +88,7 @@ class BackgroundModelAliasTests(unittest.TestCase):
         body = self._apply({"model": "gpt-5.6-terra", "stream": True,
                             "max_tokens": 16, "messages": [{"role": "user",
                                                             "content": "hi"}]})
-        self.assertEqual(body["model"], "deepseek-v4.1-flash")
+        self.assertEqual(body["model"], ca_proxy.BACKGROUND_MODEL_TARGET)
         self.assertTrue(body["stream"])
         self.assertEqual(body["max_tokens"], 16)
         self.assertEqual(body["messages"], [{"role": "user", "content": "hi"}])
