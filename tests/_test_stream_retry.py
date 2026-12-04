@@ -1522,6 +1522,77 @@ finally:
     _VRT.clear()
     _VRT.update(_saved_vrt)
 
+# ---- 图片总字节预算（照本地 CodeArts 内核 compressForVlmBatch 的口径）----
+#
+# 2026-12-03 线上：一个 34 张图的会话把 body 顶到 1.19MB，
+# 发上游时在写 body 阶段被反复掐断，两次分别卡 469s / 536s 才回 502。
+# 本地客户端在发请求**之前**就把图压到 2048KB 总预算内，耗尽即跳过剩余图
+# （[compressForVlmBatch] Total size budget exhausted, skipping remaining
+# images）。网关是零第三方依赖、没法重编码，所以等价做法是把超额的图换成
+# 一句明确的占位文字 —— 丢图，但不丢整个请求。
+import base64 as _b64
+
+def _fake_img(nbytes):
+    return ("data:image/png;base64,"
+            + _b64.b64encode(b"x" * nbytes).decode())
+
+def _img_part(nbytes):
+    return {"type": "image_url", "image_url": {"url": _fake_img(nbytes)}}
+
+check("图片预算与客户端一致（2048KB）",
+      P.CODEARTS_IMAGE_BUDGET_BYTES == 2048 * 1024,
+      P.CODEARTS_IMAGE_BUDGET_BYTES)
+
+# 1) 预算内不动
+_m = [{"role": "user", "content": [_img_part(100_000)]}]
+_d, _k = P._apply_image_budget(_m)
+check("预算内：不动消息", _d == 0 and _k == 1, (_d, _k))
+check("预算内：图片分片原样保留", P._payload_has_image(_m), None)
+
+# 2) 超预算按**出现顺序**截：前面的留下，后面的换占位
+_m2 = [{"role": "user", "content": [
+    {"type": "text", "text": "看图"}] + [_img_part(1_000_000) for _ in range(3)]}]
+_d2, _k2 = P._apply_image_budget(_m2)
+check("超预算：只保留装得下的那些", _d2 == 1 and _k2 == 2, (_d2, _k2))
+_texts = [p.get("text") or "" for p in _m2[0]["content"] if p.get("type") == "text"]
+check("超预算：占位文字说清是第几张、为什么没发",
+      any("第 3 张图片" in t and "2048 KB" in t for t in _texts), _texts)
+
+# 3) 同一张图贴多次按**份数**算，不按去重后的 URL 算
+#    （去重是 _image_urls_in 的语义，那是给转写用的；体积预算必须按份数）
+_same = _fake_img(1_000_000)
+_m3 = [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": _same}},
+    {"type": "image_url", "image_url": {"url": _same}},
+    {"type": "image_url", "image_url": {"url": _same}}]}]
+_d3, _k3 = P._apply_image_budget(_m3)
+check("同一张图贴 3 次按 3 份算体积", _d3 == 1 and _k3 == 2, (_d3, _k3))
+
+# 4) budget=0 是「关掉预算」，保持旧行为
+_m4 = [{"role": "user", "content": [_img_part(5_000_000)]}]
+_d4, _k4 = P._apply_image_budget(_m4, budget=0)
+check("预算=0 表示不限", _d4 == 0 and _k4 == 0, (_d4, _k4))
+check("预算=0 时图片原样在", P._payload_has_image(_m4), None)
+
+# 5) 非 data URL（http 图片）体积未知，不参与预算判断（不能凭空判超额）
+_m5 = [{"role": "user", "content": [
+    {"type": "image_url",
+     "image_url": {"url": "https://example.com/a.png"}}]}]
+_d5, _k5 = P._apply_image_budget(_m5)
+check("http 图片不参与预算判断", _d5 == 0 and _k5 == 1, (_d5, _k5))
+
+# 6) 支持视觉的模型也要过预算（这才是 12-03 那条路径：
+#    -1017 能读图 → 跳过转写 → 34 张原图整包发上游 → 1.19MB body）
+_SAVED_CAP = P._codearts_vision_capable
+try:
+    P._codearts_vision_capable = lambda model: True
+    _big = [{"role": "user", "content": "看图" + ""}]
+    _big[0]["content"] = [_img_part(1_000_000) for _ in range(4)]
+    _d6, _k6 = P._apply_image_budget(_big)
+    check("视觉模型直传路径同样受预算约束", _d6 == 2 and _k6 == 2, (_d6, _k6))
+finally:
+    P._codearts_vision_capable = _SAVED_CAP
+
 # ---- refresh_model_limits 必须真正收 supports_images ----
 # 逆向确认这个字段就在 gpts.models[].model_parameters 里，和 input_length /
 # max_tokens 同一层；以前只取后两个，把能力标签整条丢掉了。

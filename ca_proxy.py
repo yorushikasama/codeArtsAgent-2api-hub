@@ -4646,6 +4646,133 @@ _VISION_PROMPT = (
 VISION_DESCRIBE_TIMEOUT = ca_env.number("CODEARTS_VISION_TIMEOUT", 60.0,
                                         minimum=5.0)
 
+#: 一次请求里**图片**允许占用的总字节预算（base64 解码前的原始字节）。
+#:
+#: 为什么需要（2026-12-03 线上实测）：一个 34 张图的会话把 body 顶到
+#: **1.19MB**（`body=1191802B images=34`），发到上游时反复在写 body 阶段被
+#: 掐断（`write operation timed out` / `EOF occurred in violation of
+#: protocol`），两次请求分别卡了 469s 和 536s 才回 502，客户端早就断了。
+#:
+#: 这个值照抄本地 CodeArts 内核的常量（`agentkernelServer`，service
+#: ``image-compression``）：``SKe = 2048``（KB，一批图的总预算）、
+#: ``Zae = 2048``（单张上限）、``Qae = 1920``（单边最大像素）。客户端在**发
+#: 请求之前**就把每张图压到 1920px / webp / 总预算 2MB，预算耗尽时直接
+#: ``break`` 跳过剩余图片（日志 ``[compressForVlmBatch] Total size budget
+#: exhausted, skipping remaining images``）—— 它选择丢图而不是拒绝请求。
+#:
+#: 网关是**零第三方依赖**（纯标准库，服务器上没有 Pillow），没法重编码
+#: 图片，所以走它那条路的等价做法：超预算的图换成一句明确的占位文字。宁可
+#: 让模型知道「这里本来有张图但没带上来」，也不要把整个请求拖成 8 分钟的
+#: 502 —— 前者用户能立刻看懂，后者只会让人以为服务挂了。
+CODEARTS_IMAGE_BUDGET_BYTES = int(ca_env.number(
+    "CODEARTS_IMAGE_BUDGET_KB", 2048.0, minimum=0.0, zero_ok=True) * 1024)
+
+#: 超预算时替换掉的图片写进消息里的占位符。与转写失败那条区分开：那条是
+#: 「VLM 没读出来」，这条是「图太大、没带上去」，用户的处置完全不同。
+_IMAGE_BUDGET_PLACEHOLDER = (
+    "[此处原有第 %d 张图片，因本次请求图片总大小超过 %d KB 而未发送；"
+    "如需让模型看到它，请减少图片数量或压缩后再试]")
+
+
+def _image_bytes(url):
+    """一张图的原始字节数（估算）。非 data URL 返回 0（无从得知，按不占预算算）。"""
+    text = str(url or "")
+    if not text.startswith("data:"):
+        return 0
+    _, _, payload = text.partition(",")
+    if not payload:
+        return 0
+    # base64 每 4 个字符 3 字节；padding 扣掉。
+    pad = payload.count("=")
+    return max(0, (len(payload) * 3) // 4 - pad)
+
+
+def _apply_image_budget(messages, budget=None):
+    """按总字节预算裁掉超额图片，返回 (替换掉的张数, 保留了张数)。
+
+    与客户端 ``compressForVlmBatch`` 同一顺序语义：**按出现顺序**累计，
+    预算耗尽后剩余图片一律替换成占位文字（客户端那边是 skip，这里是替换，
+    因为网关不能直接删掉一个 content part 而不留痕迹 —— 那会让模型和用户
+    都以为上下文里本来就没这张图）。
+
+    预算 <= 0 表示不限（保持旧行为）。返回 0 时 ``messages`` 不被改动。
+
+    注意这里按**出现次数**而不是去重后的 URL 集合分配预算：同一张图贴三次
+    就是三份体积，去重会让预算形同虚设（``_image_urls_in`` 是去重的，那是
+    给转写用的语义 —— 同一张图只描述一次就够）。
+    """
+    if budget is None:
+        budget = CODEARTS_IMAGE_BUDGET_BYTES
+    if budget <= 0 or not isinstance(messages, list):
+        return 0, 0
+    # 第一遍：按出现顺序给每个图片分片编号，并算出各自字节数。
+    slots = []                      # [(msg, part_index, size)]
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for idx, part in enumerate(content):
+            url = _image_url_of(part)
+            if url:
+                slots.append((msg, idx, _image_bytes(url)))
+    if not slots:
+        return 0, 0
+    # 第二遍：按顺序装进预算，装不下的标记为要替换。
+    used = 0
+    drop = set()                    # {(id(msg), part_index)}
+    keep = 0
+    for msg, idx, size in slots:
+        if used + size <= budget:
+            used += size
+            keep += 1
+        else:
+            drop.add((id(msg), idx))
+    if not drop:
+        return 0, keep
+
+    # 第三遍：原地替换。按 msg 汇总，避免同一个 msg 被多次重写。
+    by_msg = {}
+    for msg, idx, _size in slots:
+        by_msg.setdefault(id(msg), (msg, []))[1].append(idx)
+    replaced = 0
+    number = 0
+    for msg, idxs in by_msg.values():
+        content = msg.get("content")
+        new_parts = list(content)
+        for idx in idxs:
+            number += 1
+            if (id(msg), idx) in drop:
+                new_parts[idx] = {
+                    "type": "text",
+                    "text": _IMAGE_BUDGET_PLACEHOLDER
+                            % (number, budget // 1024),
+                }
+                replaced += 1
+        msg["content"] = new_parts
+    return replaced, keep
+
+
+def _image_url_of(part):
+    """从一个 content part 里取出图片 URL；不是图片分片就返回空串。"""
+    if not isinstance(part, dict):
+        return ""
+    if isinstance(part.get("image_url"), dict):
+        return str(part["image_url"].get("url") or "")
+    if str(part.get("type") or "") in ("image", "input_image", "image_url"):
+        if isinstance(part.get("source"), dict):
+            src = part["source"]
+            data = src.get("data") or ""
+            if data:
+                return "data:%s;base64,%s" % (
+                    str(src.get("media_type") or "image/png"), data)
+            if src.get("url"):
+                return str(src["url"])
+        if isinstance(part.get("image_url"), str):
+            return str(part["image_url"])
+    return ""
+
 
 def _image_urls_in(messages):
     """按顺序取出所有图片的 URL（data URL 或 http）。重复的只留一份。"""
@@ -4798,9 +4925,24 @@ def _transcribe_images_for(model, messages):
 
     返回的 failures 非空时，调用方要把「哪些图没转成」告诉用户 —— 静默少一张
     图比整个请求失败更难查：用户会以为模型「没看懂」，其实是根本没收到。
+
+    **图片总字节预算也在这里落地**（见 ``CODEARTS_IMAGE_BUDGET_BYTES``）：
+    这一步是三个协议入口的共同必经点，所以放在这里能一次覆盖两条路径 ——
+    「不支持视觉、要转写」和「支持视觉、直接透传」。后者以前完全没有体积
+    上限，34 张图把 body 顶到 1.19MB、写 body 阶段被上游反复掐断，就是
+    2026-12-03 那两次 469s/536s 的成因。
     """
-    if not messages or _codearts_vision_capable(model) is not False:
-        # 模型自己能读图（或能力未知）：原样放行，不动 messages。
+    if not messages:
+        return 0, []
+    # 先按预算裁图：超额的图换成占位文字。放在「是否支持视觉」判断**之前**，
+    # 因为支持视觉的模型同样会把原图整包发给上游 —— 那才是体积真正大的路径。
+    _budget_dropped, _budget_kept = _apply_image_budget(messages)
+    if _budget_dropped:
+        log("images: dropped %d over-budget image(s), kept %d "
+            "(budget %d KB)" % (_budget_dropped, _budget_kept,
+                                CODEARTS_IMAGE_BUDGET_BYTES // 1024))
+    if _codearts_vision_capable(model) is not False:
+        # 模型自己能读图（或能力未知）：原样放行，不动 messages 的其余部分。
         return 0, []
     urls = _image_urls_in(messages)
     if not urls:
