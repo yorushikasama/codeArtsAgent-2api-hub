@@ -5677,8 +5677,8 @@ def _await_codearts_refresh(sess, deadline):
     # STS rotates a one-use token. Let the exchange persist its result even if
     # this caller runs out of time; bound the number of such background calls.
     with deadline.phase("sts_refresh"):
-        if not _REQUEST_STS_SLOTS.acquire(timeout=deadline.limit(None)):
-            deadline.check()
+        while not _REQUEST_STS_SLOTS.acquire(timeout=deadline.limit(None)):
+            deadline.settle()
         result = concurrent.futures.Future()
 
         def refresh():
@@ -5697,8 +5697,11 @@ def _await_codearts_refresh(sess, deadline):
             raise
         try:
             refreshed = result.result(timeout=deadline.limit(None))
-        except TimeoutError:
-            deadline.check()
+        except concurrent.futures.TimeoutError:
+            # 3.11 以前它不是内建 TimeoutError 的子类（项目支持 3.9+）；而且这次
+            # 等待可能比预算早一点回来。两种情况都由 settle() 收成
+            # DeadlineExceeded，而不是漏出一条并发库异常。
+            deadline.settle()
             raise
         deadline.check()
         return refreshed
@@ -10321,33 +10324,42 @@ class Handler(BaseHTTPRequestHandler):
     def _codearts_first_frame_lines(self, lines, deadline):
         """Ignore framing noise; only a valid chat event ends the startup budget."""
         with deadline.phase("first_frame"):
-            for line in lines:
-                deadline.check()
-                if deadline.first_frame_at is None and line is not ca_codearts.KEEPALIVE:
-                    text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
-                    text = text.strip()
-                    if not text.startswith("data:"):
-                        if text and not text.startswith(":"):
-                            continue
-                    elif text[5:].strip() == "[DONE]":
-                        continue
-                    else:
-                        try:
-                            piece = json.loads(text[5:].strip())
-                        except ValueError:
-                            continue
-                        if not isinstance(piece, dict):
-                            continue
-                        choices = piece.get("choices")
-                        if not (ca_stream.frame_error(piece) or
-                                (isinstance(choices, list) and any(
-                                    ca_stream.finish_error(choice) for choice in choices))):
-                            if not (isinstance(piece.get("usage"), dict) or
-                                    (isinstance(choices, list) and any(
-                                        isinstance(choice, dict) for choice in choices))):
+            try:
+                for line in lines:
+                    deadline.check()
+                    if deadline.first_frame_at is None and line is not ca_codearts.KEEPALIVE:
+                        text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+                        text = text.strip()
+                        if not text.startswith("data:"):
+                            if text and not text.startswith(":"):
                                 continue
-                            deadline.finish()
-                yield line
+                        elif text[5:].strip() == "[DONE]":
+                            continue
+                        else:
+                            try:
+                                piece = json.loads(text[5:].strip())
+                            except ValueError:
+                                continue
+                            if not isinstance(piece, dict):
+                                continue
+                            choices = piece.get("choices")
+                            if not (ca_stream.frame_error(piece) or
+                                    (isinstance(choices, list) and any(
+                                        ca_stream.finish_error(choice) for choice in choices))):
+                                if not (isinstance(piece.get("usage"), dict) or
+                                        (isinstance(choices, list) and any(
+                                            isinstance(choice, dict) for choice in choices))):
+                                    continue
+                                deadline.finish()
+                    yield line
+            except (ca_codearts.ChatAborted, GeneratorExit):
+                raise
+            except BaseException as exc:
+                # 到期会 shutdown 上游连接，表象是读超时 / 断流 —— 报预算而不是
+                # 表象。真断流（离截止点还远）保留自己的原因，照常走失败收尾。
+                if deadline.expired() or isinstance(exc, TimeoutError):
+                    deadline.settle()
+                raise
             deadline.check()
 
     def _codearts_open_lease(self, payload, model, messages, max_tokens,
@@ -10429,6 +10441,9 @@ class Handler(BaseHTTPRequestHandler):
                         _CODEARTS_POOL, _CodeartsAccountPool) else {}))
                 try:
                     if deadline:
+                        if session is None:
+                            # 等满的如果是剩余预算，这是到期而不是「没号」。
+                            deadline.settle()
                         deadline.check()
                 except ca_deadline.DeadlineExceeded:
                     if key is not None:

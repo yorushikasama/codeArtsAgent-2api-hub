@@ -223,8 +223,10 @@ _DNS_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _resolve_address(host, port, deadline):
-    if not _DNS_SLOTS.acquire(timeout=deadline.limit(None)):
-        deadline.check()
+    # 两个等待都以剩余预算为超时：超时返回后交给 settle() 定性。等待原语可能
+    # 比单调时钟早一点回来，此时只 check() 会在没拿到名额的情况下往下走。
+    while not _DNS_SLOTS.acquire(timeout=deadline.limit(None)):
+        deadline.settle()
     done = threading.Event()
     result = []
 
@@ -243,7 +245,8 @@ def _resolve_address(host, port, deadline):
     except BaseException:
         _DNS_SLOTS.release()
         raise
-    done.wait(deadline.limit(None))
+    while not done.wait(deadline.limit(None)):
+        deadline.settle()
     deadline.check()
     addresses = result[0]
     if isinstance(addresses, Exception):
@@ -312,6 +315,9 @@ class _SocketLease:
             except DeadlineExceeded:
                 raise
             except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # 以剩余预算为超时的 connect：早醒的那一点由 settle 收尾。
+                    self.deadline.settle()
                 self.deadline.check()
                 last_error = exc
             finally:
@@ -673,9 +679,12 @@ def _io_phase(deadline, name):
     with deadline.phase(name):
         try:
             yield
-        finally:
-            # shutdown can surface as either EOF or a protocol/socket error.
-            deadline.check()
+        except BaseException as exc:
+            # 预算到期会 shutdown socket，表象是超时 / EOF / 协议错 —— 报预算
+            # 而不是表象。其余失败（连接被拒等）保留自己的原因。
+            if deadline.expired() or isinstance(exc, TimeoutError):
+                deadline.settle()
+            raise
 
 
 def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
@@ -728,6 +737,10 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
         except DeadlineExceeded:
             raise
         except OSError as err:
+            if deadline is not None and isinstance(err, TimeoutError):
+                # 写阶段以 min(写超时, 剩余预算) 为限：撞的是预算就报预算，
+                # 且阶段停在 upload 而不是随后的退避里。
+                deadline.settle()
             if reused and _stale_connection_error(err):
                 raise _StaleConnection(err) from None
             raise _TransportFailure(urllib.error.URLError(err)) from None

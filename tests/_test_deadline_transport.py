@@ -1,11 +1,13 @@
 """Loopback coverage for first-frame deadline transport; no external services."""
 
 import contextlib
+import http.client
 from pathlib import Path
 import socket
 import sys
 import threading
 import time
+import types
 from itertools import repeat
 import unittest
 from unittest import mock
@@ -181,6 +183,55 @@ class DeadlineTransportTests(unittest.TestCase):
                     self.assertEqual(list(lines), ["y\n"])
                 with U.urlopen(req, timeout=3, deadline=self._deadline()) as resp:
                     self.assertEqual(resp.read(), b"z")
+
+    def test_dns_wait_waking_early_still_ends_at_the_deadline(self):
+        # Event.wait 可能比单调时钟的截止点早一点回来。以前随后只 check()，
+        # 结果还没到期的几毫秒里按「解析完成」去取结果（IndexError）。
+        release = threading.Event()
+
+        def blocked_lookup(*args):
+            release.wait(2.5)
+            return []
+
+        class EarlyEvent(threading.Event):
+            def wait(self, timeout=None):
+                if timeout is None:
+                    return super().wait()
+                return super().wait(max(0.0, timeout - 0.03))
+
+        early = types.SimpleNamespace(Event=EarlyEvent, Thread=threading.Thread)
+        try:
+            with mock.patch.object(U.socket, "getaddrinfo", blocked_lookup), \
+                 mock.patch.object(U, "threading", early):
+                deadline = self._deadline(0.12)
+                with deadline.phase("connect"):
+                    self._expired_at(deadline, "connect", lambda: U._resolve_address(
+                        "dns.test", 80, deadline))
+                self.assertGreaterEqual(time.monotonic() - deadline.started_at, 0.11)
+        finally:
+            release.set()
+
+    def test_socket_timeout_a_hair_early_is_reported_as_the_budget(self):
+        # 写阶段的 socket 超时以「min(写超时, 剩余预算)」为限。提前一点超时
+        # 返回的那次，报的应该是预算和 upload 阶段，而不是一条连接错误。
+        def idle(sock, stopped):
+            stopped.wait(1.5)
+
+        def early_timeout(self, *args, **kwargs):
+            time.sleep(max(0.0, self._early_deadline.remaining() - 0.03))
+            raise socket.timeout("simulated early wake")
+
+        with _upstream(idle) as url:
+            deadline = self._deadline(0.15)
+            http.client.HTTPConnection._early_deadline = deadline
+            try:
+                with mock.patch.object(http.client.HTTPConnection, "request", early_timeout):
+                    self._expired_at(deadline, "upload", lambda: U.urlopen(
+                        urllib.request.Request(url, data=b"{}", method="POST"),
+                        timeout=3, write_timeout=3, deadline=deadline))
+                self.assertGreaterEqual(time.monotonic() - deadline.started_at, 0.14)
+            finally:
+                del http.client.HTTPConnection._early_deadline
 
     def test_dns_wait_is_bounded(self):
         started = threading.Event()

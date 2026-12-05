@@ -31,8 +31,9 @@ class Deadline:
         self._timeout_phase = None
         self._closed = False
 
-    def _expire_locked(self, now):
-        if not self._closed and self.first_frame_at is None and now >= self._end:
+    def _expire_locked(self, now, force=False):
+        if not self._closed and self.first_frame_at is None and (
+                force or now >= self._end):
             if self._expired_at is None:
                 self._expired_at = now
                 self._timeout_phase = self._phases[-1][0] if self._phases else "open"
@@ -94,6 +95,33 @@ class Deadline:
             stage = self._expire_locked(self._clock())
             if stage:
                 raise DeadlineExceeded(stage)
+
+    def settle(self, hair=0.1):
+        """一次「以剩余预算为超时」的等待刚超时返回：在这里定性。
+
+        等待原语（lock/semaphore 的 acquire、Future.result、Event.wait、socket
+        超时）可能比单调时钟的截止点**早一点点**回来（Windows 上时钟粒度
+        ~15ms）。此时直接 check() 会判成「还没到期」，调用方要么把原始超时
+        异常漏出去（500 而不是 504），要么在没有拿到名额的情况下继续往下走。
+
+        返回 False 表示这次超时与预算无关（剩余远大于 hair，是等待自己的更短
+        超时），调用方按原逻辑处理。否则把剩下的这一点睡完，再以
+        DeadlineExceeded 收场 —— 报出来的阶段就是真正卡住的那一段。
+        """
+        with self._lock:
+            if self._closed or self.first_frame_at is not None:
+                return False
+            left = self._end - self._clock()
+            if left > hair:
+                return False
+        if left > 0:
+            time.sleep(left)
+        with self._lock:
+            self._expire_locked(self._clock(), force=True)
+            stage = self._timeout_phase
+        if stage:
+            raise DeadlineExceeded(stage)
+        return False
 
     def limit(self, seconds):
         self.check()
