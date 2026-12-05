@@ -168,66 +168,48 @@ async function pollCodeartsLogin(){
   }
 }
 
-/* 网关卡片上的汇总行：可用 / 总积分 · 账号数。
-   多个账号时把各自的积分加起来 —— 每个账号是独立套餐，汇总只作总览。
-   顺手把「账号累计已用积分」记到全局：顶部那张「积分消耗」卡改用它，
-   因为账号的已用积分是上游 snap-manager 给的**累计实数**（和客户端显示的
-   一致）；最近请求表里的 credit 是网关按计费档逐条估算的，拿它累加当总数
-   会漏掉接入网关之前的消耗，也攒不下估算误差。 */
-let caAccountCredit = null;
+function caCreditValue(value){
+  return Number.isFinite(value) ? fmt(value) : '—';
+}
 
-function caUpdateCardSummary(list){
-  const remainEl = document.getElementById("caCardRemain");
-  const totalEl = document.getElementById("caCardTotal");
-  const usedEl = document.getElementById("caCardUsed");
-  const acctEl = document.getElementById("caCardAccounts");
-  if(!acctEl) return;
-  if(!list){
-    acctEl.textContent = "—";
-    if(remainEl) remainEl.textContent = "—";
-    if(totalEl) totalEl.textContent = "—";
-    if(usedEl){ usedEl.textContent = "账号读取失败"; usedEl.style.color = "var(--warn)"; }
-    return;
-  }
-  const rows = list;
-  const alive = rows.filter(function(a){ return !a.sts_expired; }).length;
-  // 「有效/总数」写法在多账号时才加分母：单账号显示 "1/1" 容易让人以为
-  // 网关只认到一个号（实际是 1 个有效、共 1 个）。`/health` 那边报的是
-  // accounts / accounts_ready，两个数字口径不同，这里只把话说清楚。
-  acctEl.textContent = (rows.length > 1) ? (alive + "/" + rows.length)
-                                         : String(rows.length);
-  if(acctEl.parentNode){
-    acctEl.parentNode.title = '共 ' + rows.length + ' 个账号，其中 ' + alive +
-      ' 个 STS 有效；和 /health 的 accounts/accounts_ready 是同一批账号';
-  }
+function caHasUpstreamBalance(c){
+  return !!c && !c.remaining_estimated && Number.isFinite(c.remaining);
+}
 
-  let remain = 0, total = 0, used = 0, got = false;
-  rows.forEach(function(a){
-    const c = a && a.credit;
-    if(!c || c.total == null) return;
-    got = true;
-    total += Number(c.total) || 0;
-    remain += Number(c.remaining) || 0;
-    used += Number(c.used) || 0;
-  });
-  if(!got){
-    caAccountCredit = null;
-    if(remainEl) remainEl.textContent = "—";
-    if(totalEl) totalEl.textContent = "—";
-    if(usedEl) usedEl.textContent = "积分读取失败";
-    return;
+function caSnapshotText(snap){
+  if(!snap || !Number.isFinite(snap.at) || snap.at <= 0) return '余额刷新时间未知';
+  return '余额快照刷新于：' + caStamp(snap.at) + (snap.stale ? ' · 快照已过期' : '');
+}
+
+function caUpdateCardSummary(list, snap){
+  const remainEl = document.getElementById('caCardRemain');
+  const totalEl = document.getElementById('caCardTotal');
+  const usedEl = document.getElementById('caCardUsed');
+  const acctEl = document.getElementById('caCardAccounts');
+  const snapEl = document.getElementById('caCardSnapshot');
+  const rows = list || [];
+  const alive = rows.filter(a => !a.sts_expired).length;
+  if(acctEl){
+    acctEl.textContent = list ? (rows.length > 1 ? alive + '/' + rows.length : String(rows.length)) : '—';
+    if(acctEl.parentNode){
+      acctEl.parentNode.title = list ? '共 ' + rows.length + ' 个账号，其中 ' + alive + ' 个 STS 有效' : '';
+    }
   }
-  if(remainEl) remainEl.textContent = fmt(remain);
-  if(totalEl) totalEl.textContent = fmt(total);
-  const changed = (caAccountCredit !== used);
-  caAccountCredit = used;
-  // 账号比用量晚一步加载，卡片可能已经按 t.credit(0) 画完了 —— 拿到实数后补画一次，
-  // 免得「积分消耗」先显示 0.00 再跳变。只在真的变了时才重画。
-  if(changed && typeof refresh === "function"){ try{ refresh(); }catch(e){} }
-  if(usedEl){
-    const pct = total ? (used / total * 100) : 0;
-    usedEl.textContent = "已用 " + fmt(used) + "（" + pct.toFixed(1) + "%）";
-    usedEl.style.color = pct >= 90 ? "var(--warn)" : "var(--dim)";
+  // Sum only accounts with a known balance. Totals and spend must cover the same set.
+  const known = rows.map(a => a.credit).filter(caHasUpstreamBalance);
+  const sum = key => known.length && known.every(c => Number.isFinite(c[key]))
+    ? known.reduce((total, c) => total + c[key], 0) : null;
+  if(remainEl) remainEl.textContent = caCreditValue(sum('remaining'));
+  if(totalEl) totalEl.textContent = caCreditValue(sum('total'));
+  const used = sum('used');
+  if(usedEl) usedEl.textContent = used == null ? '' : '上游已用积分：' + fmt(used);
+  if(snapEl){
+    const notes = [];
+    if(!list) notes.push('账号读取失败');
+    else if(rows.length && !known.length) notes.push('余额未知');
+    else if(known.length < rows.length) notes.push('部分账号余额未知');
+    if(known.length) notes.push(caSnapshotText(snap));
+    snapEl.textContent = notes.join(' · ');
   }
 }
 
@@ -243,28 +225,13 @@ async function loadCodeartsAccounts(){
   try{ r = await getJSON("/accounts/codearts"); }
   catch(e){ caUpdateCardSummary(null); set('<p class="hint">读取失败：' + esc(e.message) + '</p>'); return; }
   const list = (r && r.accounts) || [];
-  caUpdateCardSummary(list);
+  const snap = (r && r.snapshot) || null;
+  caUpdateCardSummary(list, snap);
   if(!list.length){
     set('<p class="hint">还没有码道账号。走完一次授权就能添加一个。</p>');
     return;
   }
-  // 积分 / 签到现在读的是后台定时落盘的快照（面板不再现场等上游），所以
-  // 要明确告诉用户「这份数字有多旧」：新鲜时什么都不显示，超过一分钟才提。
-  // 以前这两个数是请求路径上现取的，用户天然知道是实时值；改成快照之后
-  // 「知道自己多旧」这条信息必须补上，否则旧数字会被当成实时值。
-  const snap = (r && r.snapshot) || null;
-  let snapNote = '';
-  if(snap && snap.present && snap.age_seconds != null){
-    const age = Number(snap.age_seconds) || 0;
-    if(age >= 60){
-      snapNote = '<p class="hint" style="margin:6px 0 2px">'
-        + '积分/签到为 ' + caLeft(age) + '前的快照'
-        + (snap.stale ? '（后台刷新可能已停，稍后会重试）' : '') + '</p>';
-    }
-  }else if(snap && !snap.present){
-    snapNote = '<p class="hint" style="margin:6px 0 2px">'
-      + '尚未生成后台快照，这次是现场向上游取的（较慢，之后会变快）</p>';
-  }
+  const snapNote = '<p class="hint" style="margin:6px 0 2px">' + esc(caSnapshotText(snap)) + '</p>';
   // 渲染放进 try：一旦某一项抛错，之前的表现是 set() 永远不执行、页面就一直
   // 停在「正在读取…」，看不出任何线索（fmtTime 那次就是这么被藏住的）。
   function render(showCheckin){
@@ -364,10 +331,9 @@ function caWelfareErrText(err){
    体系（token 那套走 opengw benefit，2026-10 随福利渠道一起停了），
    积分才是客户端里真正在扣的那个数。 */
 function caCreditHtml(c){
-  if(!c) return '';
-  const bits = ['积分 ' + fmt(c.used) + ' / ' + fmt(c.total)
-    + ' · 剩余 ' + fmt(c.remaining)];
-  if(c.percent != null) bits.push('已用 ' + c.percent + '%');
+  if(!caHasUpstreamBalance(c)) return '<span class="ca-sub">余额未知</span>';
+  const bits = ['上游可用积分 ' + caCreditValue(c.remaining) + ' / ' + caCreditValue(c.total)];
+  if(Number.isFinite(c.used)) bits.push('上游已用积分：' + fmt(c.used));
   if(c.package_name) bits.push(c.package_name);
   if(c.end_date) bits.push(String(c.end_date).slice(0, 10) + ' 到期');
   return '<span class="ca-sub">' + esc(bits.join(' · ')) + '</span>';

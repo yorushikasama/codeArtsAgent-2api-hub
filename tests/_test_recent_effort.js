@@ -24,8 +24,8 @@ const dom = require('./_dom_stub.js');
 const {window: domWindow} = dom.installDom({
   fetch: url => {
     const payload = String(url).includes('/usage/recent')
-      ? {rows: ROWS, total: 2, page: 1, total_pages: 1, accounts_map: {}}
-      : {rows: [], total: 0, accounts_map: {}, accounts: [], slots: [], data: [],
+      ? {rows: ROWS, total: ROWS.length, page: 1, total_pages: 1, accounts_map: {}}
+      : {rows: [], total: 0, credit: 2.75, accounts_map: {}, accounts: [], slots: [], data: [],
          results: [], byAccount: []};
     return Promise.resolve({
       status: 200, ok: true,
@@ -41,10 +41,12 @@ const ROWS = [
   {iso: '2026-10-06T12:00:00', model: 'deepseek-v4.1-flash', stream: true,
    outcome: 'completed', elapsed_ms: 1200, ttft_ms: 800, tokens_per_sec: 100,
    prompt_tokens: 10, completion_tokens: 5, reasoning_tokens: 3, cache_hit_pct: 90,
-   total_tokens: 15, credit: 0, account: 'uid-1', reasoning_effort: 'high'},
+   total_tokens: 15, credit: 0.25, credit_source: 'estimated', account: 'uid-1', reasoning_effort: 'high'},
   {iso: '2026-10-06T12:01:00', model: 'hy3', stream: false, outcome: 'completed',
    elapsed_ms: 900, ttft_ms: null, prompt_tokens: 4, completion_tokens: 2,
-   total_tokens: 6, credit: 0, account: 'uid-1'},
+   total_tokens: 6, credit: 1.5, account: 'uid-1'},
+  {model: 'explicit-zero', credit: 0, credit_source: 'upstream'},
+  {model: 'missing-credit', credit: 0},
 ];
 
 // The header cells, in order. Read from <th> rather than counted: the table is
@@ -74,7 +76,7 @@ const chip = html => /class="badge-effort"/.test(html || '');
 const api = new Function(script + `
   window.updateUI = updateUI;
   window.toast = toast;
-  return { refresh };`)();
+  return { refresh, caUpdateCardSummary, caCreditHtml };`)();
 
 (async () => {
   window.VIEW_REALM = 'intl';
@@ -112,5 +114,37 @@ const api = new Function(script + `
           label === '推理强度' || !chip(r[label]))),
         rows.map(r => Object.keys(r).filter(l => chip(r[l])).join('/')).join(', '));
 
-  console.log('recent-requests effort assertions passed (' + checks + ' checks)');
+  const snapshot = {at: 1796428800, stale: true};
+  api.caUpdateCardSummary([
+    {credit: {remaining: 0, total: 400, used: 300}},
+    {credit: {remaining: 50, total: 100, used: 50, remaining_estimated: true}},
+    {credit: null},
+  ], snapshot);
+  check('zero balance renders as 0', dom.byId('caCardRemain').textContent === '0');
+  check('partial balance excludes missing and estimated accounts',
+        dom.byId('caCardTotal').textContent === '400'
+        && dom.byId('caCardUsed').textContent === '上游已用积分：300'
+        && dom.byId('caCardSnapshot').textContent.includes('部分账号余额未知'));
+  check('stale snapshot shows its refresh time',
+        /余额快照刷新于：\d.*快照已过期/.test(dom.byId('caCardSnapshot').textContent));
+  check('an individual account without an upstream balance is unknown',
+        api.caCreditHtml({remaining: 50, remaining_estimated: true}).includes('余额未知'));
+  api.caUpdateCardSummary([{credit: {remaining: 20}}]);
+  check('fallback does not invent a refresh time or used amount',
+        dom.byId('caCardSnapshot').textContent === '余额刷新时间未知'
+        && dom.byId('caCardUsed').textContent === '');
+  api.caUpdateCardSummary([{credit: null}], snapshot);
+  check('missing balances are not displayed as zero',
+        dom.byId('caCardRemain').textContent === '—'
+        && dom.byId('caCardSnapshot').textContent === '余额未知');
+  await api.refresh();
+  check('gateway usage card keeps the gateway total regardless of upstream balances',
+        /网关记账积分[\s\S]*?2\.75[\s\S]*?含估算/.test(dom.byId('cards').innerHTML)
+        && !dom.byId('cards').innerHTML.includes('300'));
+  check('recent gateway estimate is labeled', effortRow['积分'].includes('网关估算'));
+  check('historical charge stays source unknown', plainRow['积分'].includes('来源未知'));
+  check('upstream explicit zero is labeled', /0\.00.*上游返回/.test(rowOf('explicit-zero')['积分']));
+  check('missing credit is a dash', rowOf('missing-credit')['积分'] === '—');
+
+  console.log('recent-requests effort and credit assertions passed (' + checks + ' checks)');
 })();

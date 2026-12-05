@@ -1407,7 +1407,8 @@ def _credit_package_fetch(access_key, secret_key, security_token,
         return None
     used = total.get("package_credit_used") or 0
     remain = total.get("package_credit_remain")
-    if remain is None:
+    remaining_estimated = remain is None
+    if remaining_estimated:
         remain = amount - used
     package = payload.get("package") or {}
 
@@ -1432,6 +1433,7 @@ def _credit_package_fetch(access_key, secret_key, security_token,
         "used": used,
         "total": amount,
         "remaining": remain,
+        **({"remaining_estimated": True} if remaining_estimated else {}),
         "percent": round(used / amount * 100, 2) if amount else None,
         "package_name": (package.get("package_name_cn")
                          or package.get("package_name_en") or ""),

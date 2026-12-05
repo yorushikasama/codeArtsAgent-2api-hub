@@ -223,15 +223,10 @@ async function refreshInner(gen){
   // 「（国内版）」后缀，但这个部署只剩码道一个出口，加后缀反而让人以为还有
   // 另一个区域没看到，所以留空。
   const realmTag = '';
-  // 「积分消耗」优先用**账号的已用积分**（上游 snap-manager 给的累计实数，
-  // 和客户端显示一致）。/usage 的 credit 总数是网关按计费档逐条估算的 --
-  // 接入网关之前的消耗它攒不到，误差也会滚进总数，所以只作账号读取失败时
-  // 的兜底，不当主数展示。
-  const creditUsed = (caAccountCredit != null) ? caAccountCredit : t.credit;
-  const creditSub = caAccountCredit != null ? '账号累计已用' : '';
+  const creditUsed = Number.isFinite(t.credit) ? t.credit.toFixed(2) : '—';
   document.getElementById('cards').innerHTML =
     card('网关调用量' + realmTag, fmt(t.requests) + ' <span style="font-size:13px;font-weight:500;color:var(--dim);margin-left:4px">次</span>', '', '') +
-    card('积分消耗' + realmTag, (creditUsed != null ? Number(creditUsed).toFixed(2) : '—') + ' <span style="font-size:13px;font-weight:500;color:var(--dim);margin-left:4px">积分</span>', creditSub, 'warn') +
+    card('网关记账积分', creditUsed, '含估算', 'warn') +
     card('请求成功率' + realmTag, '<span style="color:' + (perf.errors ? 'var(--warn)' : 'var(--accent2)') + '">' + succStr + '</span>', '', '');
 
   const total = recent.total || 0;
@@ -319,13 +314,19 @@ async function refreshInner(gen){
         + '<td data-label="总 token">'
         + '<b' + (r.usage_missing ? ' title="上游没回 usage，token 数缺失" style="cursor:help"' : '') + '>'
         + fmt(r.total_tokens) + '</b>' + (r.usage_missing ? ' <span class="badge warn" style="font-size:10px">无用量</span>' : '') + '</td>'
-        // 积分：按码道自己的计费档逐条算（compute in ca_codearts.credit_for_usage），
-        // 与账号级的「总已用积分」同一口径。估算价格那一列已移除 —— 两套价格
-        // 并排显示只会让人不知道该信哪个。
-        + '<td data-label="积分" style="color:var(--accent2)" title="按码道计费档算出的单条积分（与客户端「总已用积分」同口径）">' + (r.credit ? Number(r.credit).toFixed(2) : '—') + '</td>'
+        + '<td data-label="积分" style="color:var(--accent2)">' + recentCreditHtml(r) + '</td>'
       + '</tr>';
       }).join('') + '</tbody></table>'
     : '<div class="empty">还没有请求记录</div>';
+}
+
+function recentCreditHtml(row){
+  const source = row.credit_source;
+  const credit = typeof row.credit === 'string' && row.credit.trim() ? Number(row.credit) : row.credit;
+  if(!Number.isFinite(credit) || (!credit && source !== 'upstream')) return '—';
+  const label = source === 'estimated' ? '网关估算'
+    : source === 'upstream' ? '上游返回' : '来源未知';
+  return credit.toFixed(2) + ' <small style="color:var(--dim)">' + label + '</small>';
 }
 
 (async function initDashboard(){

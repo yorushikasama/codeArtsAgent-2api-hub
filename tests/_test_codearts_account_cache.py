@@ -81,6 +81,19 @@ _c2 = _with_stub(stub, lambda: C.credit_package("AK-hit", "SK", "TOK"))
 check("第二次调用不落 HTTP（桩只被打一次）", len(stub.calls) == 1, stub.calls)
 check("两次结果一致", _c1 == _c2 and _c1["used"] == 40.0, (_c1, _c2))
 
+for reported in (None, 0):
+    source = _Counter()
+    metric = source.payload["metrics"][0]
+    if reported is None:
+        del metric["package_credit_remain"]
+    else:
+        metric["package_credit_remain"] = reported
+    balance = _with_stub(source, lambda: C.credit_package(
+        "AK-balance", "SK", "TOK", use_cache=False))
+    check("只有缺失余额才使用估算兜底 %s" % reported,
+          balance["remaining"] == (60 if reported is None else 0)
+          and balance.get("remaining_estimated", False) is (reported is None), balance)
+
 # 2. 不同 AK 各自取：按 AK 隔离，不是全局一份。
 _c3 = _with_stub(stub, lambda: C.credit_package("AK-other", "SK", "TOK"))
 check("不同 AK 各打一次上游", len(stub.calls) == 2, stub.calls)
@@ -357,6 +370,21 @@ try:
 finally:
     C.credit_package = _saved_credit
     C.welfare_daily = _saved_welfare
+
+from unittest.mock import patch
+
+for stamp, stale in ((1000, False), (1000, True), (None, False)):
+    now = 1000 + (P.ca_account_snapshot.ACCOUNT_SNAPSHOT_STALE + 1 if stale else 1)
+    snapshot = {"at": stamp, "accounts": {"solo": {"credit": {"remaining": 0}}}}
+    with patch.object(P.ca_account_snapshot, "load_snapshot", return_value=snapshot), \
+         patch.object(P.ca_account_snapshot.time, "time", return_value=now):
+        handler = _FakeAccountsHandler()
+        P.Handler._get_codearts_accounts(handler)
+        payload = handler.sent[1]
+        check("快照时间直接来自快照：%s，过期：%s" % (stamp, stale),
+              payload["snapshot"]["at"] == stamp and payload["snapshot"]["stale"] is stale
+              and payload["accounts"][0]["credit"]["remaining"] == 0, payload)
+check("冷启动缓存回退不伪造刷新时间", _payload["snapshot"]["at"] is None)
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

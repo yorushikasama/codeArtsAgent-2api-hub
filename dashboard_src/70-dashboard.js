@@ -442,7 +442,7 @@ function drawSeries(){
       ['Token', fmtCompact(b.total_tokens)],
       ['吞吐', ((b.total_tokens||0)/step).toFixed(1) + ' tok/s'],
       ['失败', fmtCompact(b.errors)],
-      ['积分', (b.credit||0).toFixed(2)],
+      ['网关记账积分', (b.credit||0).toFixed(2)],
     ];
     tip.innerHTML = `<div class="tt-t">${tt}</div>` +
       rows.map(r => `<div class="tt-r"><span>${r[0]}</span><b>${r[1]}</b></div>`).join('');

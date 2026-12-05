@@ -148,6 +148,24 @@ check("cached > prompt 时被夹到 prompt（不产生负价）",
       C.credit_for_usage("GLM-5.2", 100, 500, 0) == round(2.0 * 100 / 1e6 / 0.05, 4),
       C.credit_for_usage("GLM-5.2", 100, 500, 0))
 
+section("逐请求积分来源不改变记账金额")
+from unittest.mock import patch
+
+with patch.object(P, "_persist_usage") as persist, patch.object(P, "log"):
+    for model, usage, value, source in (
+        ("GLM-5.2", {"credit": 1.5}, 1.5, "upstream"),
+        ("GLM-5.2", {"prompt_tokens": 1000, "completion_tokens": 200}, 0.272, "estimated"),
+        ("GLM-5.2", {"credit": 0, "prompt_tokens": 1000}, 0.16, "estimated"),
+        ("no-such-model", {"credit": 0}, 0, "upstream"),
+        ("no-such-model", {"total_tokens": 2}, 0, None),
+        ("no-such-model", None, None, None),
+    ):
+        P.record_usage(model, usage)
+        written = persist.call_args[0][0]
+        check("逐请求积分数值与来源 %s / %s" % (value, source),
+              written.get("credit") == value and written.get("credit_source") == source,
+              written)
+
 # 分段计价：32K 是分界，越过它单价从 3.2 跳到 4.8
 pro = C.CREDIT_TIERS["openpangu-2.0-pro"]
 check("32000 输入落在第一段", C._pick_credit_tier(pro, 32000)["input_price"] == 3.2)

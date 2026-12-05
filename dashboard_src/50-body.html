@@ -100,11 +100,11 @@
     <!-- 汇总行：可用 / 总积分 · 账号数。旧版网关卡片上就有这一行，删掉 WorkBuddy
          那套之后跟着没了；积分接口找到后补回来（数字来自 /accounts/codearts）。 -->
     <div id="caCardSummary" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--fg)">
-      <span>可用 <b id="caCardRemain" class="mono">—</b> / <b id="caCardTotal" class="mono">—</b> 总积分</span>
+      <span><span>上游可用积分</span> <b id="caCardRemain" class="mono">—</b> / <b id="caCardTotal" class="mono">—</b></span>
       <span style="color:var(--dim)">·</span>
       <span><b id="caCardAccounts" class="mono">—</b> 个账号</span>
-      <span style="color:var(--dim)">·</span>
-      <span style="color:var(--dim)" id="caCardUsed">已用 —</span>
+      <span style="color:var(--dim)" id="caCardUsed"></span>
+      <span style="color:var(--dim);overflow-wrap:anywhere" id="caCardSnapshot"></span>
     </div>
   </div>
 
@@ -376,7 +376,7 @@
            套件按这些字符串找它；表头 sticky 由 #creditHistoryTable thead th 规则管）。 -->
       <div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-          <div style="font-size:12px;color:var(--dim)">当前范围内最近消耗积分（credit &gt; 0）的请求。</div>
+          <div style="font-size:12px;color:var(--dim)">网关记账积分（含估算），不等同于上游账户扣费。</div>
           <button class="sec mini" onclick="loadCreditHistory(this)">刷新</button>
         </div>
         <div style="overflow-x:auto;max-height:260px">

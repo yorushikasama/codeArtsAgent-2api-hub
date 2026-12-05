@@ -993,15 +993,18 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     """
     fields = _extract_usage(usage) or {}
     usage_missing = not fields
-    # 积分：上游不按请求返回扣了多少，用码道自己的计费档按公式算
-    #（公式来自本机客户端的 calculateTurnCredits：价×token/1e6/倍率）。
-    # 拿不到该模型档位（免费/未定价）就不写，保持 0 而不是编一个数。
+    # 缺少上游逐请求积分时沿用原来的估算，来源只作展示，不参与限额。
     if not fields.get("credit"):
         estimated = ca_codearts.credit_for_usage(
             model, fields.get("prompt_tokens"), fields.get("cached_tokens"),
             fields.get("completion_tokens"))
         if estimated:
             fields["credit"] = estimated
+            fields["credit_source"] = "estimated"
+    if "credit_source" not in fields and usage:
+        reported = usage.get("credit")
+        if type(reported) in (int, float):
+            fields["credit_source"] = "upstream"
     row = {
         "at": time.time(),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -8965,6 +8968,7 @@ class Handler(BaseHTTPRequestHandler):
             "accounts": items,
             "snapshot": {
                 "present": snapshot is not None,
+                "at": snapshot["at"] if age is not None else None,
                 "age_seconds": None if age is None else round(age, 1),
                 "stale": (age is not None
                           and age > ca_account_snapshot.ACCOUNT_SNAPSHOT_STALE),
