@@ -685,6 +685,9 @@ def _io_phase(deadline, name):
             if deadline.expired() or isinstance(exc, TimeoutError):
                 deadline.settle()
             raise
+        # Linux 上到期时的 shutdown 让阻塞读以**干净 EOF** 返回，http.client 会把
+        # 截断的响应头当成读完 —— 到期之后的「成功」不是结果。
+        deadline.check()
 
 
 def _exchange(conn, req, selector, scheme, proxy_info, key, reused,

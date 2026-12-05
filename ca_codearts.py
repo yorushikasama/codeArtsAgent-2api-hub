@@ -54,6 +54,7 @@ import hmac
 import http.client
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -3165,6 +3166,32 @@ def _stream_socket(resp):
     return getattr(raw, "_sock", None)
 
 
+def _cap_read_timeout(sock, deadline, state):
+    """首帧之前，把 socket 读超时压到「原值与剩余预算取小」；首帧之后恢复原值。
+
+    为什么能动读超时（与 ``_wait_readable`` 的告诫相反）：预算到期的请求本来
+    就废弃，不存在「超时之后还要接着读」，SocketIO 的超时毒化在这里无害。
+    只会压短、不会放长，原有的空闲检测不受影响。
+
+    有了它，截止由 socket 自己的超时保证，不必依赖「到期时看门狗线程把阻塞
+    读唤醒」—— 那在 Winsock 上只是尽力而为（2026-12-05 本机实测偶发唤不醒，
+    读一直挂到 socket 原本的超时）。
+    """
+    try:
+        if deadline.first_frame_at is not None:
+            if "timeout" in state:
+                sock.settimeout(state.pop("timeout"))
+            return
+        if "timeout" not in state:
+            state["timeout"] = sock.gettimeout()
+        current = state["timeout"]
+        left = deadline.remaining()
+        if not math.isinf(left) and (current is None or left < current):
+            sock.settimeout(left)
+    except (OSError, ValueError):
+        pass    # 假对象 / 已关闭：管不了就照旧
+
+
 def _wait_readable(sock, timeout, fp=None, resp=None):
     """等 socket 变可读，**不碰 socket 自己的读超时**。
 
@@ -3351,6 +3378,10 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
     stats.setdefault("bytes", 0)
 
     sock = _stream_socket(resp) if idle_timeout else None
+    # 首帧之前的读不越过剩余预算（见 _cap_read_timeout）。与上面的 sock 分开：
+    # 那个只管心跳，这个只管截止，互不影响 ``stats["sock"]`` 的含义。
+    budget_sock = _stream_socket(resp) if deadline is not None else None
+    budget_state = {}
     idle_streak = 0
     limit = max_idle if max_idle is not None else STREAM_MAX_IDLE
     # 0 / 负数一律按「上限关掉了」，但**不能真的无限等**：一条静默的流会挂到
@@ -3394,6 +3425,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
                 stats["pings"] += 1
                 yield KEEPALIVE
                 continue
+        if budget_sock is not None:
+            _cap_read_timeout(budget_sock, deadline, budget_state)
         failed = None
         try:
             try:

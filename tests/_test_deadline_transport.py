@@ -2,6 +2,7 @@
 
 import contextlib
 import http.client
+import os
 from pathlib import Path
 import socket
 import sys
@@ -68,7 +69,15 @@ def _upstream(*handlers):
 
 
 class _WatchdogDeadline(Deadline):
-    """Leave socket operation timeouts untouched to exercise active shutdown."""
+    """Leave socket operation timeouts untouched to exercise active shutdown.
+
+    POSIX wakes a thread blocked in a socket read from another thread reliably
+    (shutdown is enough). Winsock does not - shutdown / closesocket during a
+    pending poll are best-effort and intermittently leave the read blocked
+    until the socket's own timeout - so on Windows the suite runs with the real
+    timeouts. That is also what a Windows deployment relies on: connect, write,
+    headers and first-frame reads are each capped by the remaining budget.
+    """
 
     def limit(self, seconds):
         if seconds is None:
@@ -77,9 +86,12 @@ class _WatchdogDeadline(Deadline):
         return seconds
 
 
+_WATCHDOG = _WatchdogDeadline if os.name != "nt" else Deadline
+
+
 class DeadlineTransportTests(unittest.TestCase):
     def _deadline(self, seconds=0.40):
-        deadline = _WatchdogDeadline(seconds)
+        deadline = _WATCHDOG(seconds)
         self.addCleanup(deadline.close)
         return deadline
 
@@ -122,6 +134,45 @@ class DeadlineTransportTests(unittest.TestCase):
             stopped.wait(2.5)
 
         with _upstream(partial) as url:
+            deadline = self._deadline()
+            self._expired_at(deadline, "headers", lambda: U.urlopen(
+                urllib.request.Request(url), timeout=3, deadline=deadline))
+
+    def test_first_frame_read_is_bounded_even_if_the_watchdog_cannot_wake_it(self):
+        # 看门狗线程唤不醒阻塞读时（Winsock 上偶发），首帧前的读仍要在截止点
+        # 结束：靠的是把 socket 读超时压到剩余预算，而不是跨线程唤醒。
+        def partial_chunk(sock, stopped):
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\nfe")
+            stopped.wait(2.5)
+
+        with _upstream(partial_chunk) as url, \
+             mock.patch.object(U._SocketLease, "shutdown", lambda self, how: None):
+            deadline = _WatchdogDeadline(0.40)
+            self.addCleanup(deadline.close)
+            with U.urlopen(urllib.request.Request(url), timeout=3,
+                           deadline=deadline) as resp:
+                with deadline.phase("first_frame"):
+                    self._expired_at(deadline, "first_frame", lambda: next(
+                        C.iter_sse(resp)))
+
+    def test_clean_eof_after_expiry_is_not_a_response(self):
+        # Linux 上到期时的 shutdown 让阻塞的响应头读取以干净 EOF 结束，而
+        # http.client 把截断的响应头当作读完 —— 成功路径上不检查到期的话，
+        # 预算已经用完的请求会拿到一个 200（2026-12-05 服务器实测）。
+        # 这里在不强制关闭 socket 的前提下让对端在到期后悄悄走掉，复现这条
+        # 「读完了但读到的是 EOF」的路径。
+        def partial_then_close(sock, stopped):
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event")
+            stopped.wait(0.5)
+
+        def quiet_shutdown(self, how):
+            self.raw.shutdown(how)
+
+        with _upstream(partial_then_close) as url, \
+             mock.patch.object(U._SocketLease, "shutdown", quiet_shutdown):
             deadline = self._deadline()
             self._expired_at(deadline, "headers", lambda: U.urlopen(
                 urllib.request.Request(url), timeout=3, deadline=deadline))
