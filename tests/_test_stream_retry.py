@@ -524,8 +524,9 @@ check("Messages 链路仍然带 stream（对照，不该被改坏）",
 
 # 预算判断真的能拿到它：模拟一个流式请求走到预算检查
 _src = io.open(P.__file__, encoding="utf-8").read()
-check("预算判断读的是 payload 的 stream（chat 入口）或转换后的字段",
-      'if (retryable and payload.get("stream")' in _src, None)
+check("流式建连重试使用共享 deadline 的剩余预算",
+      'elapsed = open_budget - deadline.remaining()' in _src
+      and 'if (retryable and (deadline or payload.get("stream"))' in _src, None)
 check("responses_to_chat 里有 stream 拷贝（这条静态钉住回归）",
       'chat["stream"] = bool(payload.get("stream"))' in _src, None)
 
@@ -622,8 +623,8 @@ for _s in (_r, _r2, _r3):
     except Exception:
         pass
 
-check("_wait_readable 的签名接受 fp（调用点已传）",
-      "_wait_readable(sock, idle_timeout," in
+check("iter_sse 用受截止约束的等待时间，仍检查 Python 读缓冲",
+      "_wait_readable(sock, wait," in
       io.open(C.__file__, encoding="utf-8").read(), None)
 check("iter_sse 把 resp 也传下去了（分帧判定要用 chunk_left）",
       "getattr(resp, \"fp\", None), resp)" in

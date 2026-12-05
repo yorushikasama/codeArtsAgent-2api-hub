@@ -72,6 +72,7 @@ import uuid
 import ca_activity
 import ca_account_snapshot
 import ca_codearts
+import ca_deadline
 import ca_protocol
 import ca_webtools
 import ca_stream
@@ -80,6 +81,7 @@ import ca_logstore
 import ca_settings
 
 import ca_upstream_pool
+from contextlib import contextmanager, nullcontext
 
 # 用量读取/聚合域（2026-10-24 拆出）：实现住 ca_usage，这里 re-export
 # 保持 Handler 与测试的 P.<name> 访问不变；bind 的 lambda 在调用时读
@@ -2828,9 +2830,7 @@ CODEARTS_TPM_COOLDOWN = ca_env.number("CODEARTS_TPM_COOLDOWN", 20.0,
 CODEARTS_AUTH_COOLDOWN = ca_env.number("CODEARTS_AUTH_COOLDOWN", 300.0,
                                        minimum=0.0, zero_ok=True)
 
-#: 上游把 chunked 流掐断后，在**一个字都还没给客户端**的前提下换号重开几次。
-#: 只在没出内容时重开：那时客户端只收到一个空的 role 帧，整段重来完全无感；
-#: 吐过内容之后再重开会把两段回答拼在一起，比断流更难排查。
+#: 上游断流时，只在还没发出 HTTP 200 的前提下换号重开。
 CODEARTS_STREAM_RESTARTS = ca_env.number("CODEARTS_STREAM_RESTARTS", 1,
                                          minimum=0, integer=True, zero_ok=True)
 
@@ -2839,7 +2839,7 @@ CODEARTS_STREAM_RESTARTS = ca_env.number("CODEARTS_STREAM_RESTARTS", 1,
 CODEARTS_STREAM_RESTART_BUDGET = ca_env.number("CODEARTS_STREAM_RESTART_BUDGET", 90.0,
                                                minimum=1.0)
 
-#: 建连重试的总预算（秒，只作用于流式请求）。
+#: 流式请求从上游调度到首个有效 SSE 事件的总预算（秒），重试不重新计时。
 #:
 #: 官方哲学（2026-10-24 对照官方内核日志重新校准）：上游抖动期间官方客户端
 #: **从不把失败硬塞给用户** —— 429/5xx 按 2s 起步退避重试最多 10 次，排队
@@ -3332,7 +3332,8 @@ class _CodeartsAccountPool:
             self._limit_blocked(sess, model, limits, stats)
             for sess in sessions)
 
-    def acquire(self, timeout=None, session_key=None, model=None, exclude=()):
+    def acquire(self, timeout=None, session_key=None, model=None, exclude=(),
+                *, startup_deadline=None):
         """要一个名额。返回 ``(session, key)``；拿不到时 ``(None, None)``。
 
         先试「不等待」的：谁有空位给谁。全都忙才在**第一个候选**上等一小会
@@ -3403,13 +3404,13 @@ class _CodeartsAccountPool:
             for sess in ordered:
                 key = self.key_of(sess)
                 if self._sem(key).acquire(blocking=False):
-                    return self._admit(sess, key), key
+                    return self._admit(sess, key, startup_deadline), key
             remaining = deadline - time.time()
             if remaining <= 0:
                 return None, None
             key = self.key_of(ordered[0])
             if self._sem(key).acquire(timeout=min(0.25, remaining)):
-                return self._admit(ordered[0], key), key
+                return self._admit(ordered[0], key, startup_deadline), key
             time.sleep(min(0.05, max(0.0, deadline - time.time())))
 
     def _state_path(self):
@@ -3490,12 +3491,17 @@ class _CodeartsAccountPool:
                     self._affinity.pop(name, None)
             self._save_affinity_locked(now)
 
-    def _admit(self, sess, key):
+    def _admit(self, sess, key, startup_deadline=None):
         """已经拿到槽位：记在跑数、顺手把 STS 续上。"""
         with self._lock:
             self._inflight[key] = self._inflight.get(key, 0) + 1
         try:
-            return _ensure_fresh(sess)
+            if startup_deadline is None:
+                return _ensure_fresh(sess)
+            left, expired, renewable = _codearts_left(sess)
+            if renewable and (expired or (left is not None and left < CODEARTS_REFRESH_MARGIN)):
+                return _await_codearts_refresh(sess, startup_deadline)
+            return sess
         except BaseException:
             self.release(key)
             raise
@@ -3843,7 +3849,8 @@ def untrack_codearts_session(session_id):
 CODEARTS_BUSY_TIMEOUT = ca_env.number("CODEARTS_BUSY_TIMEOUT", 2.0, minimum=0.5)
 
 
-def codearts_session_busy(cred, account_label, timeout=None, account_key=None):
+def codearts_session_busy(cred, account_label, timeout=None, account_key=None,
+                          *, deadline=None, session_id=None):
     """``heartbeat busy`` + 记账，返回 ``(session_id, ok, detail)``。
 
     记账在**成功或超时**时都做：超时的那条心跳上游可能已经收到了（只是
@@ -3857,9 +3864,15 @@ def codearts_session_busy(cred, account_label, timeout=None, account_key=None):
     """
     if timeout is None:
         timeout = CODEARTS_BUSY_TIMEOUT
-    session_id = ca_codearts.new_session_id()
-    ok, detail = ca_codearts.heartbeat(*(cred + (session_id, "busy")),
-                                       timeout=timeout)
+    session_id = session_id or ca_codearts.new_session_id()
+    try:
+        ok, detail = ca_codearts.heartbeat(*(cred + (session_id, "busy")),
+                                           timeout=timeout,
+                                           **({"deadline": deadline} if deadline else {}))
+    except ca_deadline.DeadlineExceeded:
+        # An interrupted busy may already have registered upstream.
+        track_codearts_session(session_id, account_label, account_key)
+        raise
     if ok:
         track_codearts_session(session_id, account_label, account_key)
     elif not str(detail).startswith("HTTP 4"):
@@ -3868,10 +3881,11 @@ def codearts_session_busy(cred, account_label, timeout=None, account_key=None):
     return session_id, ok, detail
 
 
-def codearts_session_idle(cred, session_id, timeout=6):
+def codearts_session_idle(cred, session_id, timeout=6, *, deadline=None):
     """``heartbeat idle`` + 销账。失败**保留**登记：下次启动还能补一次。"""
     ok, detail = ca_codearts.heartbeat(*(cred + (session_id, "idle")),
-                                       timeout=timeout)
+                                       timeout=timeout,
+                                       **({"deadline": deadline} if deadline else {}))
     if ok:
         untrack_codearts_session(session_id)
     return ok, detail
@@ -3980,8 +3994,9 @@ class _CodeartsLease:
 
     def __init__(self, resp, account_label, started_at, account_key,
                  session_id=None, session_cred=None, max_idle=None,
-                 idle_timeout=None, extra=None):
+                 idle_timeout=None, extra=None, deadline=None):
         self.resp = resp
+        self.deadline = deadline
         self.account_label = account_label
         self.started_at = started_at
         self.account_key = account_key
@@ -4076,7 +4091,8 @@ class _CodeartsLease:
             self.resp, abort_check, stats=stats,
             idle_timeout=(self.idle_timeout if idle_timeout is None
                           else idle_timeout),
-            max_idle=self.max_idle)
+            max_idle=self.max_idle,
+            **({"deadline": self.deadline} if self.deadline else {}))
 
     def byte_lines(self, abort_check=None, stats=None):
         """逐行吐出（bytes）—— Responses / Messages 的事件翻译器吃这种。
@@ -4103,11 +4119,12 @@ class _CodeartsLease:
         结束标记（三段收尾各 6 秒）。现在先关连接（上游立刻回收会话），
         再去写 ``[DONE]``，最后才 idle + 还名额。
         """
-        with self._ping_lock:
-            if self._closed:
-                return
-            # 先占住锁：等在途的那次 busy 落地，然后再也不会有新的 busy。
-            self._closed = True
+        # Stop new renewals before closing the stream. release_slot() waits
+        # for an in-flight renewal before sending idle, within the budget or
+        # in the background if the request times out.
+        if self._closed:
+            return
+        self._closed = True
         self._ping_stop.set()
         try:
             self.resp.close()      # 关上游连接 = 上游立刻回收这条会话
@@ -4126,12 +4143,54 @@ class _CodeartsLease:
             if self._slot_released:
                 return
             self._slot_released = True
-        if self.session_id and self._session_cred:
-            ok, detail = codearts_session_idle(
-                self._session_cred, self.session_id)
-            if not ok:
-                log("codearts session idle failed: %s" % detail)
-        _CODEARTS_POOL.release(self.account_key)
+        _release_codearts_attempt(_CODEARTS_POOL, self.account_key,
+                                  self._session_cred, self.session_id,
+                                  self.deadline, self._ping_lock)
+
+
+def _release_codearts_attempt(pool, key, cred, session_id, deadline=None,
+                              ping_lock=None):
+    """Keep the slot until idle finishes, without holding up a timed-out caller."""
+    if not (cred and session_id):
+        pool.release(key)
+        return
+
+    def cleanup(budget=None):
+        locked = False
+        try:
+            with budget.phase("heartbeat_cleanup") if budget else nullcontext():
+                if ping_lock is not None:
+                    if budget is None:
+                        ping_lock.acquire()
+                        locked = True
+                    else:
+                        locked = ping_lock.acquire(timeout=budget.limit(None))
+                        budget.check()
+                        if not locked:
+                            return False
+                ok, detail = codearts_session_idle(
+                    cred, session_id, **({"deadline": budget} if budget else {}))
+                if not ok:
+                    log("codearts session idle failed: %s" % detail)
+        except ca_deadline.DeadlineExceeded:
+            return False
+        except Exception as exc:
+            log("codearts session idle failed: %s" % exc)
+        finally:
+            if locked:
+                ping_lock.release()
+        pool.release(key)
+        return True
+
+    if deadline is None or not deadline.expired():
+        active_budget = deadline if deadline and deadline.first_frame_at is None else None
+        if cleanup(active_budget):
+            return
+    worker = threading.Thread(target=cleanup, name="codearts-session-idle", daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        pool.release(key)  # Keep the registry record for later reconciliation.
 
 
 class _SettingsError(Exception):
@@ -4424,7 +4483,7 @@ def _codearts_max_tokens(payload):
     return capped
 
 
-def _codearts_extra(payload, cred=None):
+def _codearts_extra(payload, cred=None, *, deadline=None):
     """思考参数 + 采样参数合成一份 extra（上游认的那些，见 ca_codearts）。
 
     两件事分开算、合一发：`thinking` / `reasoning_effort` 决定思考预算，
@@ -4442,16 +4501,22 @@ def _codearts_extra(payload, cred=None):
     """
     effort_allowed = None
     if cred:
+        deadline_kw = {"deadline": deadline} if deadline else {}
         try:
             effort_allowed = ca_codearts.refresh_thinking_strengths(
                 cred[0], cred[1], cred[2],
-                ca_codearts.resolve_model(str(payload.get("model") or "")))
+                ca_codearts.resolve_model(str(payload.get("model") or "")),
+                **deadline_kw)
+        except ca_deadline.DeadlineExceeded:
+            raise
         except Exception:              # noqa: BLE001 —— 档位表失败不拦请求
             effort_allowed = None
         # 模型真值（input/output 上限）顺路刷一次（TTL 1h，写回
         # BUILTIN_MODEL_LIMITS；失败保留旧值）—— 上游上新模型不用等手表。
         try:
-            ca_codearts.refresh_model_limits(cred[0], cred[1], cred[2])
+            ca_codearts.refresh_model_limits(cred[0], cred[1], cred[2], **deadline_kw)
+        except ca_deadline.DeadlineExceeded:
+            raise
         except Exception:              # noqa: BLE001 —— 刷新失败不拦请求
             pass
     merged = {}
@@ -5603,6 +5668,40 @@ def _sts_dead_by_external(sess):
                    (time.time() - marked_at) / 60.0, probes + 1))
         return False
     return True
+
+
+_REQUEST_STS_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _await_codearts_refresh(sess, deadline):
+    # STS rotates a one-use token. Let the exchange persist its result even if
+    # this caller runs out of time; bound the number of such background calls.
+    with deadline.phase("sts_refresh"):
+        if not _REQUEST_STS_SLOTS.acquire(timeout=deadline.limit(None)):
+            deadline.check()
+        result = concurrent.futures.Future()
+
+        def refresh():
+            try:
+                result.set_result(_ensure_fresh(sess))
+            except BaseException as exc:
+                result.set_exception(exc)
+            finally:
+                _REQUEST_STS_SLOTS.release()
+
+        try:
+            deadline.check()
+            threading.Thread(target=refresh, name="codearts-request-sts", daemon=True).start()
+        except BaseException:
+            _REQUEST_STS_SLOTS.release()
+            raise
+        try:
+            refreshed = result.result(timeout=deadline.limit(None))
+        except TimeoutError:
+            deadline.check()
+            raise
+        deadline.check()
+        return refreshed
 
 
 def _ensure_fresh(sess):
@@ -10194,8 +10293,66 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(exc.status, exc.message, exc.err_type,
                            retry_after=exc.retry_after)
 
+    @contextmanager
+    def _codearts_stream_deadline(self, payload, model, messages):
+        budget, body_bytes = _codearts_open_budget_for(payload, messages)
+        deadline = ca_deadline.Deadline(budget)
+        deadline.body_bytes = body_bytes
+        outcome, stage = "no_frame", None
+        try:
+            yield deadline
+        except ca_deadline.DeadlineExceeded as exc:
+            outcome, stage = "deadline", exc.stage
+            raise
+        finally:
+            if deadline.first_frame_at is not None:
+                outcome = "streamed"
+            log("codearts stream timing: model=%s outcome=%s phase=%s attempts=%d %s"
+                % (model, outcome, stage or "-", deadline.attempts,
+                   " ".join("%s=%d" % item for item in deadline.summary().items())))
+            deadline.close()
+
+    def _codearts_deadline_reply(self, fail, model, deadline, exc, *, anthropic=False):
+        message = str(exc)
+        record_error(model, 504, message, elapsed_ms=deadline.summary()["total_ms"],
+                     account=deadline.account, stream=True, key=self._key_id())
+        return fail(504, message, "api_error" if anthropic else "upstream_timeout")
+
+    def _codearts_first_frame_lines(self, lines, deadline):
+        """Ignore framing noise; only a valid chat event ends the startup budget."""
+        with deadline.phase("first_frame"):
+            for line in lines:
+                deadline.check()
+                if deadline.first_frame_at is None and line is not ca_codearts.KEEPALIVE:
+                    text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+                    text = text.strip()
+                    if not text.startswith("data:"):
+                        if text and not text.startswith(":"):
+                            continue
+                    elif text[5:].strip() == "[DONE]":
+                        continue
+                    else:
+                        try:
+                            piece = json.loads(text[5:].strip())
+                        except ValueError:
+                            continue
+                        if not isinstance(piece, dict):
+                            continue
+                        choices = piece.get("choices")
+                        if not (ca_stream.frame_error(piece) or
+                                (isinstance(choices, list) and any(
+                                    ca_stream.finish_error(choice) for choice in choices))):
+                            if not (isinstance(piece.get("usage"), dict) or
+                                    (isinstance(choices, list) and any(
+                                        isinstance(choice, dict) for choice in choices))):
+                                continue
+                            deadline.finish()
+                yield line
+            deadline.check()
+
     def _codearts_open_lease(self, payload, model, messages, max_tokens,
-                             fail=None, anthropic=False, defer_errors=False):
+                             fail=None, anthropic=False, defer_errors=False,
+                             *, deadline=None):
         """拿**某个账号**的并发名额 + 建连（含重试与换号）。
 
         三种结果：
@@ -10245,6 +10402,15 @@ class Handler(BaseHTTPRequestHandler):
         delay_kind = "busy"
         attempt = 0
         credit_excluded = set()
+        deadline_kw = {"deadline": deadline} if deadline else {}
+
+        def phase(name):
+            return deadline.phase(name) if deadline else nullcontext()
+
+        def backoff(seconds):
+            with phase("backoff"):
+                (deadline.sleep if deadline else time.sleep)(seconds)
+
         while True:
             if self._client_disconnected():
                 log("codearts aborted before open: client gone model=%s" % model)
@@ -10254,9 +10420,20 @@ class Handler(BaseHTTPRequestHandler):
             # 换个号试试」，不是继续占着排队位置。
             wait = (CODEARTS_SLOT_WAIT if not attempt and not credit_excluded
                     else min(2.0, CODEARTS_SLOT_WAIT))
-            session, key = _CODEARTS_POOL.acquire(
-                wait, session_key=sticky_key, model=model,
-                **({"exclude": credit_excluded} if credit_excluded else {}))
+            with phase("account"):
+                session, key = _CODEARTS_POOL.acquire(
+                    deadline.limit(wait) if deadline else wait,
+                    session_key=sticky_key, model=model,
+                    **({"exclude": credit_excluded} if credit_excluded else {}),
+                    **({"startup_deadline": deadline} if deadline and isinstance(
+                        _CODEARTS_POOL, _CodeartsAccountPool) else {}))
+                try:
+                    if deadline:
+                        deadline.check()
+                except ca_deadline.DeadlineExceeded:
+                    if key is not None:
+                        _CODEARTS_POOL.release(key)
+                    raise
             if session is None:
                 err = self._codearts_no_slot(_reply, model, t_start, anthropic,
                                              retry_cooling=attempt < len(delays))
@@ -10264,26 +10441,27 @@ class Handler(BaseHTTPRequestHandler):
                     return err, None
                 # 有号、都在冷却，且冷却比这次预算短：退避一轮再看（与聚合
                 # 路径同一口径，见 _codearts_no_slot）。
-                time.sleep(max(delays[attempt], 0.0))
+                backoff(max(delays[attempt], 0.0))
                 attempt += 1
                 continue
 
             account_label = (session.get("account") or {}).get("label")
-            # 先向上游登记一条会话（busy），再带着同一个 user-session-id 发请求。
-            # 不登记的话，每个请求都会让上游**隐式开一条永不注销的会话** ——
-            # 3 个名额很快占满，之后一律 TM.00001041（2026-10-22 事故：客户端
-            # 连接早断了，上游那边的会话还挂着）。
+            if deadline:
+                deadline.attempts += 1
+                deadline.account = account_label
             cred = (session.get("accessKey"), session.get("secretKey"),
                     session.get("securitytoken"))
-            session_id, hb_ok, hb_detail = codearts_session_busy(
-                cred, account_label, account_key=key)
-            if not hb_ok:
-                # 登记失败**不阻断**：心跳是保命手段，不是前置条件。真拿不到
-                # 名额时 open_chat 会回 1041，走下面的重试 / 换号。
-                log("codearts session busy failed: %s" % hb_detail)
+            session_id = ca_codearts.new_session_id() if deadline else None
+            resp = None
             try:
-                # extra 先算出来再发：产物要跟着 lease 回去落账（推理强度列）。
-                extra = _codearts_extra(payload, cred)
+                with phase("heartbeat"):
+                    session_id, hb_ok, hb_detail = codearts_session_busy(
+                        cred, account_label, account_key=key,
+                        **(dict(deadline_kw, session_id=session_id) if deadline else {}))
+                    if not hb_ok:
+                        log("codearts session busy failed: %s" % hb_detail)
+                with phase("metadata"):
+                    extra = _codearts_extra(payload, cred, **deadline_kw)
                 status, resp, text = ca_codearts.open_chat(
                     cred[0], cred[1], cred[2], model, messages,
                     max_tokens=max_tokens, stream=True,
@@ -10292,8 +10470,15 @@ class Handler(BaseHTTPRequestHandler):
                     tools=payload.get("tools"),
                     tool_choice=payload.get("tool_choice"),
                     session_id=session_id,
-                    session_retry=attempt + len(credit_excluded))
+                    session_retry=attempt + len(credit_excluded), **deadline_kw)
+                if deadline:
+                    deadline.check()
                 last_exc = None
+            except ca_deadline.DeadlineExceeded:
+                if resp is not None:
+                    resp.close()
+                _release_codearts_attempt(_CODEARTS_POOL, key, cred, session_id, deadline)
+                raise
             except Exception as exc:            # noqa: BLE001
                 status, resp, text, last_exc = None, None, "", exc
 
@@ -10308,13 +10493,11 @@ class Handler(BaseHTTPRequestHandler):
                                             session_cred=cred,
                                             idle_timeout=_codearts_stream_idle(),
                                             max_idle=_codearts_stream_max_idle(),
-                                            extra=extra)
-            # 没拿到句柄：刚 busy 的那个 id 要立刻注销（哪怕 busy 本身没成）。
-            # 不注销，上游可能已经记成半开会话，白占一个名额。
-            codearts_session_idle(cred, session_id)
-
-            # 这一轮失败：先把名额还掉，再决定是换号重试还是放弃。
-            _CODEARTS_POOL.release(key)
+                                            extra=extra, deadline=deadline)
+            # Reconcile the upstream session before returning the local slot.
+            _release_codearts_attempt(_CODEARTS_POOL, key, cred, session_id, deadline)
+            if deadline:
+                deadline.check()
 
             if last_exc is None and ca_stream.account_credit_exhausted(status, text):
                 _CODEARTS_POOL.mark_credit_exhausted(key)
@@ -10382,11 +10565,13 @@ class Handler(BaseHTTPRequestHandler):
             # 预算按 body 大小放宽：大 body 单次失败的代价更高（写阶段超时
             # 实测 127s），210s 只够试一次就没有第二次机会了（见
             # CODEARTS_LARGE_BODY_BUDGET_MULT）。
-            open_budget, body_bytes = _codearts_open_budget_for(payload,
-                                                                  messages)
-            if (retryable and payload.get("stream")
-                    and (elapsed > open_budget
-                         or elapsed + need > open_budget)):
+            if deadline:
+                open_budget, body_bytes = deadline.seconds, deadline.body_bytes
+                elapsed = open_budget - deadline.remaining()
+            else:
+                open_budget, body_bytes = _codearts_open_budget_for(payload, messages)
+            if (retryable and (deadline or payload.get("stream"))
+                    and elapsed + need > open_budget):
                 log("codearts open budget exhausted: model=%s %.0fs "
                     "(another attempt needs ~%.0fs: %.0fs backoff + ~%.0fs "
                     "upstream, budget %.0fs body=%dB) shape=%s"
@@ -10400,7 +10585,7 @@ class Handler(BaseHTTPRequestHandler):
                 % (attempt + 1, len(delays), delay_kind, model, account_label,
                    (str(last_exc) if last_exc else (text or "")[:120]),
                    _codearts_request_shape(payload, messages, max_tokens)))
-            time.sleep(next_sleep)
+            backoff(next_sleep)
             attempt += 1
 
         return self._codearts_lease_failure_exit(
@@ -10488,6 +10673,13 @@ class Handler(BaseHTTPRequestHandler):
         """
         model, messages, max_tokens = codearts_prepare_request(payload,
                                                                "chat")
+        try:
+            with self._codearts_stream_deadline(payload, model, messages) as deadline:
+                return self._codearts_chat_stream(payload, model, messages, max_tokens, deadline)
+        except ca_deadline.DeadlineExceeded as exc:
+            return self._codearts_deadline_reply(self._error, model, deadline, exc)
+
+    def _codearts_chat_stream(self, payload, model, messages, max_tokens, deadline):
         created = int(time.time())
         cid = "chatcmpl-codearts-%s" % uuid.uuid4().hex[:24]
         t_start = time.time()
@@ -10530,7 +10722,8 @@ class Handler(BaseHTTPRequestHandler):
         while True:
             try:
                 error, lease = self._codearts_open_lease(
-                    payload, model, messages, max_tokens, defer_errors=True)
+                    payload, model, messages, max_tokens, defer_errors=True,
+                    deadline=deadline)
             except _DeferredHTTPError as exc:
                 # 建连失败。**只有一次建连（还没发过头）才回状态码**；重开那一轮
                 # 头早就 200 了，只能写本协议的错误帧 —— 以前这里会再写一个完整
@@ -10573,8 +10766,8 @@ class Handler(BaseHTTPRequestHandler):
             tail = ca_stream.StreamTail()
             try:
                 try:
-                    for line in lease.lines(self._client_disconnected,
-                                            stream_stats):
+                    for line in self._codearts_first_frame_lines(
+                            lease.lines(self._client_disconnected, stream_stats), deadline):
                         if line is ca_codearts.KEEPALIVE:
                             # 上游在思考、一个字都没吐。首帧前不能发（还没承诺
                             # 200，那时失败要能回错误码），首帧后发一条 SSE 注释
@@ -10678,14 +10871,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not finished_normally:
                     lease.release_slot()
 
-            # 上游断了，但一个字都还没给客户端（只发过那个空的 role 帧）：
-            # 换号重开一条，对客户端完全无感。**吐过内容就不能重开** —— 两段
-            # 回答拼在一起比断流更难排查，而且上下文已经和第一次不同了。
-            # tool_parts 也要算「吐过」：客户端按 index 归并工具调用的参数分片，
-            # 重开的流又从 index=0 发同一个调用，两段参数会粘成坏 JSON。
-            if (truncated and not content_parts and not reasoning_parts
-                    and not tool_parts
-                    and not frame_err
+            # Once headers are committed, even a role-only frame is visible
+            # to the client. Report a stream error rather than replaying it.
+            if (truncated and not headers_sent and not frame_err
                     and restarts < CODEARTS_STREAM_RESTARTS
                     and (time.time() - t_start) < CODEARTS_STREAM_RESTART_BUDGET
                     and not self._client_disconnected()):
@@ -11015,8 +11203,17 @@ class Handler(BaseHTTPRequestHandler):
         messages = prune_history_for_upstream(
             messages, model, _codearts_max_tokens(chat_req),
             source="responses")
+        try:
+            with self._codearts_stream_deadline(chat_req, model, messages) as deadline:
+                return self._responses_codearts_sse(
+                    chat_req, custom_names, request_meta, namespace_map, model, messages, deadline)
+        except ca_deadline.DeadlineExceeded as exc:
+            return self._codearts_deadline_reply(self._error, model, deadline, exc)
+
+    def _responses_codearts_sse(self, chat_req, custom_names, request_meta,
+                               namespace_map, model, messages, deadline):
         error, lease = self._codearts_open_lease(
-            chat_req, model, messages, _codearts_max_tokens(chat_req))
+            chat_req, model, messages, _codearts_max_tokens(chat_req), deadline=deadline)
         if error is not None:
             return error
         if lease is None:
@@ -11051,7 +11248,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             try:
                 _lines = ca_stream.tap_lines(
-                    lease.byte_lines(self._client_disconnected, _break_stats),
+                    self._codearts_first_frame_lines(
+                        lease.byte_lines(self._client_disconnected, _break_stats), deadline),
                     tap, keepalive=ca_codearts.KEEPALIVE)
                 for frame in stream_responses_events(_lines, model, holder):
                     if not headers_sent:
@@ -11095,6 +11293,8 @@ class Handler(BaseHTTPRequestHandler):
                 log("responses/codearts closed by client model=%s" % model)
                 self._record_aborted(model, lease, tap, holder, self._key_id())
                 return None
+            except ca_deadline.DeadlineExceeded:
+                raise
             except Exception as exc:                 # noqa: BLE001
                 # **但账必须记**：以前这里只有一个 [DONE] 就 return，异常整个
                 # 从统计里消失（10-23 有 6 个请求就是这么没的）。
@@ -11336,9 +11536,18 @@ class Handler(BaseHTTPRequestHandler):
         messages = prune_history_for_upstream(
             messages, model, _codearts_max_tokens(chat_req),
             source="messages")
+        try:
+            with self._codearts_stream_deadline(chat_req, model, messages) as deadline:
+                return self._messages_codearts_sse(
+                    chat_req, anthropic_error, model, messages, deadline)
+        except ca_deadline.DeadlineExceeded as exc:
+            return self._codearts_deadline_reply(
+                anthropic_error, model, deadline, exc, anthropic=True)
+
+    def _messages_codearts_sse(self, chat_req, anthropic_error, model, messages, deadline):
         error, lease = self._codearts_open_lease(
             chat_req, model, messages, _codearts_max_tokens(chat_req),
-            fail=anthropic_error, anthropic=True)
+            fail=anthropic_error, anthropic=True, deadline=deadline)
         if error is not None:
             return error
         if lease is None:
@@ -11365,8 +11574,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 for frame in ca_protocol.stream_messages_events(
                         ca_stream.tap_lines(
-                            lease.byte_lines(self._client_disconnected,
-                                             _break_stats), tap,
+                            self._codearts_first_frame_lines(
+                                lease.byte_lines(self._client_disconnected, _break_stats),
+                                deadline), tap,
                             keepalive=ca_codearts.KEEPALIVE),
                         model, holder):
                     if not headers_sent:
@@ -11439,6 +11649,8 @@ class Handler(BaseHTTPRequestHandler):
                     ConnectionAbortedError):
                 self._record_aborted(model, lease, tap, holder, self._key_id())
                 return None
+            except ca_deadline.DeadlineExceeded:
+                raise
             except Exception as exc:                 # noqa: BLE001
                 log("messages/codearts stream aborted: %s" % exc)
                 # 账必须记：以前这里只补一个 error 帧就 return，异常整个从

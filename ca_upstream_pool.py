@@ -25,15 +25,19 @@ _KeepAlivePool._sweep_locked）：只回收被碰到过的那个键的话，一�
 的键（比如某个代理出口的账号被禁用）会把连接一直留到进程退出。
 """
 import base64
+import contextlib
 import http.client
 import io
 import os
+import socket
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from ca_deadline import DeadlineExceeded
 
 #: 关闭开关认这些值；其余（含未设置）都视为开启。
 _KEEPALIVE_OFF = ("0", "off", "false", "no")
@@ -213,6 +217,111 @@ def _connection_looks_alive(conn):
     return False
 
 
+# getaddrinfo cannot be cancelled. Bound both the caller's wait and the
+# number of daemon workers that can outlive requests when DNS gets stuck.
+_DNS_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _resolve_address(host, port, deadline):
+    if not _DNS_SLOTS.acquire(timeout=deadline.limit(None)):
+        deadline.check()
+    done = threading.Event()
+    result = []
+
+    def resolve():
+        try:
+            result.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except Exception as exc:
+            result.append(exc)
+        finally:
+            _DNS_SLOTS.release()
+            done.set()
+
+    try:
+        deadline.check()
+        threading.Thread(target=resolve, name="upstream-dns", daemon=True).start()
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    done.wait(deadline.limit(None))
+    deadline.check()
+    addresses = result[0]
+    if isinstance(addresses, Exception):
+        raise addresses
+    return addresses
+
+
+class _SocketLease:
+    """Own a raw shutdown handle independent of TLS and response makefile()."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.raw = None
+        self.sock = None
+
+    def attach(self, sock):
+        # wrap_socket detaches the source socket; SSLSocket.shutdown mutates
+        # SSL state. Shutting down a raw duplicate avoids both races.
+        fd = socket.dup(sock.fileno())
+        try:
+            self.raw = socket.socket(sock.family, sock.type, sock.proto, fileno=fd)
+        except BaseException:
+            socket.close(fd)
+            raise
+        self.sock = sock
+        self.deadline.track_socket(self)
+        self.deadline.check()
+
+    def shutdown(self, how):
+        # Winsock shutdown alone does not wake CPython's socket poll; close
+        # both handles on expiry. The base close invalidates the active handle
+        # in place, unlike os-level close or close deferred by makefile().
+        try:
+            self.raw.shutdown(how)
+        finally:
+            if os.name == "nt":
+                try:
+                    self.sock._real_close()
+                finally:
+                    self.raw.close()
+
+    def close(self):
+        # Unregister before invalidating state; the watchdog may be running.
+        self.deadline.untrack_socket(self)
+        raw, self.raw = self.raw, None
+        self.sock = None
+        if raw is not None:
+            raw.close()
+
+    def connect(self, address, timeout, source_address):
+        host, port = address
+        last_error = OSError("getaddrinfo returned no addresses")
+        for family, kind, proto, _, addr in _resolve_address(host, port, self.deadline):
+            sock = None
+            connected = False
+            try:
+                sock = socket.socket(family, kind, proto)
+                self.attach(sock)
+                sock.settimeout(self.deadline.limit(timeout))
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(addr)
+                self.deadline.check()
+                connected = True
+                return sock
+            except DeadlineExceeded:
+                raise
+            except OSError as exc:
+                self.deadline.check()
+                last_error = exc
+            finally:
+                if not connected:
+                    self.close()
+                    if sock is not None:
+                        sock.close()
+        raise last_error
+
+
 class _PooledResponse(http.client.HTTPResponse):
     """带「用完归还」语义的 HTTPResponse。
 
@@ -225,9 +334,11 @@ class _PooledResponse(http.client.HTTPResponse):
     归还与否只认「读没读到自然结尾」这一个事实，绝不凭「isclosed()」——
     close() 也会把 fp 置空，但那不代表 body 读干净了。
     """
-    _pool = None          # 以下三个由 _exchange() 在 getresponse() 之后挂上
+    _pool = None          # 以下由 _exchange() 在 getresponse() 之后挂上
     _pool_key = None
     _pool_conn = None
+    _deadline = None
+    _socket_lease = None
     _released = False
     _chunked_done = False
 
@@ -251,19 +362,21 @@ class _PooledResponse(http.client.HTTPResponse):
 
     def _release(self):
         """决定这条连接的归宿：还回池，或关掉。幂等，可多次调用。"""
-        if self._released:
+        conn = self._pool_conn
+        if self._released or conn is None:
             return
         self._released = True
-        pool, key, conn = self._pool, self._pool_key, self._pool_conn
-        if pool is None or conn is None:
-            return
-        if (self._body_complete() and not self.will_close
+        if self._socket_lease is not None:
+            self._socket_lease.close()
+            self._socket_lease = None
+        if (self._pool is not None and self._body_complete() and not self.will_close
+                and (self._deadline is None or self._deadline.remaining() > 0)
                 and conn.sock is not None):
-            pool.release(key, conn)
+            self._pool.release(self._pool_key, conn)
         else:
             # Connection: close（will_close）、半截 body、连接已断——一律丢弃：
             # 复用一条脏连接会让下一条请求读到上一条的残留 body。
-            pool.discard(conn)
+            _POOL.discard(conn)
 
     def _close_conn(self):
         http.client.HTTPResponse._close_conn(self)
@@ -552,7 +665,21 @@ def _request_headers(req, scheme, proxy_info):
     return {name.title(): value for name, value in headers.items()}
 
 
-def _exchange(conn, req, selector, scheme, proxy_info, key, reused):
+@contextlib.contextmanager
+def _io_phase(deadline, name):
+    if deadline is None:
+        yield
+        return
+    with deadline.phase(name):
+        try:
+            yield
+        finally:
+            # shutdown can surface as either EOF or a protocol/socket error.
+            deadline.check()
+
+
+def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
+              deadline, write_timeout, read_timeout, pool):
     """在 conn 上完成一次请求/响应交换，返回挂好归还语义的响应对象。
 
     失败时抛：
@@ -562,25 +689,74 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused):
     """
     method = req.get_method()
     headers = _request_headers(req, scheme, proxy_info)
+    if pool is None:
+        headers["Connection"] = "close"
+    lease = _SocketLease(deadline) if deadline is not None else None
+    resp = None
     try:
-        conn.request(method, selector, req.data, headers,
-                     encode_chunked=req.has_header("Transfer-encoding"))
-    except OSError as err:
-        # 与 urllib do_open 一致：发送阶段（含惰性 connect）的 OSError 包成 URLError
-        if reused and _stale_connection_error(err):
-            raise _StaleConnection(err) from None
-        raise _TransportFailure(urllib.error.URLError(err)) from None
-    try:
-        resp = conn.getresponse()
-    except ConnectionError as err:
-        # RemoteDisconnected（状态行都没读到）等；http.client 已自行关掉连接
-        if reused and _stale_connection_error(err):
-            raise _StaleConnection(err) from None
-        raise _TransportFailure(err) from None
+        try:
+            if lease is not None:
+                with _io_phase(deadline, "connect"):
+                    if conn.sock is None:
+                        # stdlib uses this hook for TCP, then tunnels (if set)
+                        # and wraps in TLS while the raw handle is registered.
+                        original = conn._create_connection
+                        conn._create_connection = lease.connect
+                        try:
+                            if scheme == "https":
+                                http.client.HTTPConnection.connect(conn)
+                                host = conn._tunnel_host or conn.host
+                                conn.sock = conn._context.wrap_socket(
+                                    conn.sock, server_hostname=host,
+                                    do_handshake_on_connect=False)
+                                lease.sock = conn.sock
+                                # Expiry while TLS replaces the active handle
+                                # may have hit the detached TCP socket instead.
+                                deadline.check()
+                                conn.sock.do_handshake()
+                            else:
+                                conn.connect()
+                        finally:
+                            conn._create_connection = original
+                    else:
+                        lease.attach(conn.sock)
+            with _io_phase(deadline, "upload"):
+                if lease is not None:
+                    conn.sock.settimeout(deadline.limit(write_timeout))
+                conn.request(method, selector, req.data, headers,
+                             encode_chunked=req.has_header("Transfer-encoding"))
+        except DeadlineExceeded:
+            raise
+        except OSError as err:
+            if reused and _stale_connection_error(err):
+                raise _StaleConnection(err) from None
+            raise _TransportFailure(urllib.error.URLError(err)) from None
+        try:
+            with _io_phase(deadline, "headers"):
+                if lease is not None:
+                    sock = conn.sock
+                    sock.settimeout(deadline.limit(read_timeout))
+                resp = conn.getresponse()
+                if lease is not None:
+                    # After headers, use the ordinary per-read timeout. The
+                    # raw lease still enforces the aggregate cap until finish().
+                    sock.settimeout(read_timeout)
+        except ConnectionError as err:
+            if reused and _stale_connection_error(err):
+                raise _StaleConnection(err) from None
+            raise _TransportFailure(err) from None
+    except BaseException:
+        if lease is not None:
+            lease.close()
+        if resp is not None:
+            resp.close()
+        raise
     # 到这一步连接的归宿归响应对象管：读完归还、中途关闭丢弃
-    resp._pool = _POOL
+    resp._pool = pool
     resp._pool_key = key
     resp._pool_conn = conn
+    resp._deadline = deadline
+    resp._socket_lease = lease
     resp.url = req.get_full_url()
     resp.msg = resp.reason
     return resp
@@ -590,6 +766,8 @@ def _read_error_body(resp):
     """把错误响应体读完（有界），让连接可以安全复用；读失败就返回已拿到的部分。"""
     try:
         return resp.read(_ERROR_BODY_MAX + 1)[:_ERROR_BODY_MAX]
+    except DeadlineExceeded:
+        raise
     except Exception:
         return b""
 
@@ -623,7 +801,7 @@ def egress_key(url, proxy=""):
         pass
     return (scheme, host, port, proxy_raw)
 
-def urlopen(req, timeout=30, proxy=""):
+def urlopen(req, timeout=30, proxy="", *, deadline=None, write_timeout=None):
     """连接池版 urlopen。签名与 ca_accounts.urlopen 一致。
 
     失败语义与 urllib 对齐：HTTP >= 400 抛 HTTPError（body 已读好，挂在 BytesIO
@@ -647,17 +825,26 @@ def urlopen(req, timeout=30, proxy=""):
     # 相同、只是串写法不同（宁可多一条连接，也不赌两个出口是同一个）。
     key = (scheme, host, port, proxy_raw)
 
-    def factory():
-        return _new_connection(scheme, host, port, proxy_info, timeout)
+    # For a bounded request, disabling keep-alive means one-off connections,
+    # not falling through to an opener that cannot interrupt socket I/O.
+    pool = _POOL if deadline is None or enabled() else None
+    if deadline is not None:
+        write_timeout = timeout if write_timeout is None else write_timeout
+    acquire_timeout = timeout if deadline is None else deadline.limit(write_timeout)
 
-    conn, reused = _POOL.acquire(key, timeout, factory)
+    def factory():
+        return _new_connection(scheme, host, port, proxy_info, acquire_timeout)
+
+    conn, reused = (pool.acquire(key, acquire_timeout, factory) if pool is not None
+                    else (factory(), False))
     # 只对可重放的 body（bytes/None）做安全重试：file-like 的 body 重发会从当前位置
     # 续读，第二条请求会残缺。本仓库的调用点全是 bytes，这个判断只是兜底。
     replayable = req.data is None or isinstance(req.data, (bytes, bytearray, memoryview))
     retried = False
     while True:
         try:
-            resp = _exchange(conn, req, selector, scheme, proxy_info, key, reused)
+            resp = _exchange(conn, req, selector, scheme, proxy_info, key, reused,
+                             deadline, write_timeout, timeout, pool)
         except _StaleConnection as stale:
             _POOL.discard(conn)
             if reused and replayable and not retried:
@@ -666,17 +853,16 @@ def urlopen(req, timeout=30, proxy=""):
                 # 再用池连接就把重试的安全前提破坏掉了）。
                 retried = True
                 reused = False
+                if deadline is not None:
+                    deadline.check()
                 conn = factory()
-                _POOL.note_created()
+                pool.note_created()
                 continue
             raise stale.original
         except _TransportFailure as failure:
             _POOL.discard(conn)
             raise failure.original
-        except PoolBypass:
-            # 连接已经由响应对象归还/关闭，这里不能再碰它
-            raise
-        except Exception:
+        except BaseException:
             # 连接状态未知（协议错、超时……）：不归还，直接关掉
             _POOL.discard(conn)
             raise
@@ -685,9 +871,12 @@ def urlopen(req, timeout=30, proxy=""):
             return resp
         # 非 2xx：先把 body 读完（有界），连接的去向也随之定下（读完且对端
         # keep-alive 就归还，Connection: close 或半截就丢弃）
-        body = _read_error_body(resp)
-        resp.close()
-        if 300 <= status < 400:
+        try:
+            with _io_phase(deadline, "headers"):
+                body = _read_error_body(resp)
+        finally:
+            resp.close()
+        if deadline is None and 300 <= status < 400:
             # 重定向跟随（相对 Location、换主机、POST 降级 GET）交给 urllib 原路径，
             # 语义一字不改。代价是这一条请求会被发两次——3xx 在这条链路上不出现
             # （都是 JSON API），值得。

@@ -48,6 +48,7 @@ WorkBuddy 那套是 `state + authUrl` 轮询、一次一个 state；码道这套
 
 import base64
 import codecs
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -66,6 +67,8 @@ import urllib.parse
 import urllib.request
 
 import ca_env
+import ca_upstream_pool
+from ca_deadline import DeadlineExceeded
 
 # ---------------------------------------------------------------------------
 # 环境常量（prod / cn-north-4）
@@ -400,8 +403,28 @@ def authorize_url(port, pkce, ticket_id, theme=1, locale="zh-cn",
     return f"{PORTAL_HOST}/authorize?" + urllib.parse.urlencode(query)
 
 
+def _deadline_kwargs(deadline):
+    return {} if deadline is None else {"deadline": deadline}
+
+
+def _urlopen(req, timeout, deadline):
+    if deadline is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    proxy = urllib.request.getproxies().get(req.type, "")
+    return ca_upstream_pool.urlopen(req, timeout=timeout, proxy=proxy,
+                                    deadline=deadline)
+
+
+def _read_response(resp, deadline, size=None):
+    try:
+        return resp.read() if size is None else resp.read(size)
+    finally:
+        if deadline is not None:
+            deadline.check()
+
+
 def _http(method, url, headers=None, body=None, timeout=DEFAULT_TIMEOUT,
-          query=None, idempotent=True):
+          query=None, idempotent=True, *, deadline=None):
     """发一次 HTTP 并归一错误。``idempotent=False`` 表示「重复发送会改变
     上游状态」——此时超时绝不能被当成普通的网络抖动。
 
@@ -432,8 +455,8 @@ def _http(method, url, headers=None, body=None, timeout=DEFAULT_TIMEOUT,
     for name, value in (headers or {}).items():
         req.add_header(name, value)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with _urlopen(req, timeout, deadline) as resp:
+            raw = _read_response(resp, deadline)
             status = resp.status
     except urllib.error.HTTPError as exc:
         raw = exc.read() if hasattr(exc, "read") else b""
@@ -446,6 +469,8 @@ def _http(method, url, headers=None, body=None, timeout=DEFAULT_TIMEOUT,
         if not idempotent and _after_send(exc.reason):
             err.indeterminate = True
         raise err from exc
+    except DeadlineExceeded:
+        raise
     except (socket.timeout, TimeoutError) as exc:   # urlopen 之外的裸超时
         err = CodeArtsError(f"请求超时：{exc}")
         if not idempotent:
@@ -1228,7 +1253,8 @@ def clamp_max_tokens(model_id, max_tokens):
 #: UI 的两分组，与客户端侧一致。
 
 
-def builtin_models(access_key, secret_key, security_token, timeout=DEFAULT_TIMEOUT):
+def builtin_models(access_key, secret_key, security_token, timeout=DEFAULT_TIMEOUT,
+                   *, deadline=None):
     """内置模型目录（只读）。返回服务端 builtinModels 原样。
 
     X-Security-Token 必须**在签名前**就放进请求头：令牌参与签名，
@@ -1246,7 +1272,8 @@ def builtin_models(access_key, secret_key, security_token, timeout=DEFAULT_TIMEO
     if security_token:
         headers["X-Security-Token"] = security_token
     headers = aksk_sign(access_key, secret_key, "GET", url, {}, headers)
-    payload = _http("GET", url, headers=headers, timeout=timeout)
+    payload = _http("GET", url, headers=headers, timeout=timeout,
+                    **_deadline_kwargs(deadline))
     listing = payload.get("builtinModels")
     if not isinstance(listing, list):
         raise CodeArtsError("invalid builtin model directory response")
@@ -1605,7 +1632,7 @@ AGENT_CENTER_DETAIL_PATH = "/v1/agent-center/agents/detail"
 
 
 def agent_center_agents(access_key, secret_key, security_token,
-                        timeout=DEFAULT_TIMEOUT):
+                        timeout=DEFAULT_TIMEOUT, *, deadline=None):
     """AgentCenter：当前账号可用的 agent 清单（含 agent_id）。
 
     逆自 kernel 的 agent-center 模块：GET {snap}/v1/agent-center/agents/
@@ -1627,11 +1654,11 @@ def agent_center_agents(access_key, secret_key, security_token,
         headers["X-Security-Token"] = security_token
     headers = aksk_sign(access_key, secret_key, "GET", url, query, headers)
     return _http("GET", url, headers=headers, timeout=timeout,
-                 query=query)
+                 query=query, **_deadline_kwargs(deadline))
 
 
 def agent_center_agent_detail(access_key, secret_key, security_token,
-                              agent_id, timeout=DEFAULT_TIMEOUT):
+                              agent_id, timeout=DEFAULT_TIMEOUT, *, deadline=None):
     """AgentCenter：单个 agent 的详情（``gpts.models[]`` 是模型真值来源）。
 
     同一签名口径；``agent_id`` 来自 :func:`agent_center_agents`。
@@ -1649,11 +1676,11 @@ def agent_center_agent_detail(access_key, secret_key, security_token,
         headers["X-Security-Token"] = security_token
     headers = aksk_sign(access_key, secret_key, "GET", url, query, headers)
     return _http("GET", url, headers=headers, timeout=timeout,
-                 query=query)
+                 query=query, **_deadline_kwargs(deadline))
 
 
 def thinking_variants(access_key, secret_key, security_token, model_names,
-                      timeout=DEFAULT_TIMEOUT):
+                      timeout=DEFAULT_TIMEOUT, *, deadline=None):
     """每个模型能选哪些思考档位。
 
     逆向自本机客户端 kernel 的 fetchThinkingVariants：
@@ -1675,7 +1702,8 @@ def thinking_variants(access_key, secret_key, security_token, model_names,
                       ensure_ascii=False).encode("utf-8")
     headers = aksk_sign(access_key, secret_key, "POST", url, {}, headers,
                         payload_hash=hashlib.sha256(body).hexdigest())
-    payload = _http("POST", url, headers=headers, body=body, timeout=timeout)
+    payload = _http("POST", url, headers=headers, body=body, timeout=timeout,
+                    **_deadline_kwargs(deadline))
     variants = payload.get("variants") or {}
     out = {}
     for name, info in variants.items():
@@ -1718,7 +1746,7 @@ _THINKING_STRENGTHS = {}      # model -> (expires_at, strengths 元组或 None)
 
 
 def refresh_thinking_strengths(access_key, secret_key, security_token,
-                               model, timeout=8.0):
+                               model, timeout=8.0, *, deadline=None):
     """查一个模型的思考档位白名单：tuple（可为空）或 None（未知）。
 
     带 TTL 缓存；上游拉取失败时回落到种子表 —— 种子来自官方客户端本地缓存，
@@ -1733,9 +1761,12 @@ def refresh_thinking_strengths(access_key, secret_key, security_token,
     resolved = None
     try:
         info = thinking_variants(access_key, secret_key, security_token,
-                                 [model], timeout=timeout).get(model)
+                                 [model], timeout=timeout,
+                                 **_deadline_kwargs(deadline)).get(model)
         if info is not None:
             resolved = tuple(str(x) for x in (info.get("strengths") or []))
+    except DeadlineExceeded:
+        raise
     except Exception:                      # noqa: BLE001 —— 网络失败回落种子
         resolved = None
     if resolved is None:
@@ -1836,7 +1867,7 @@ def model_truth_meta(model_id):
 
 
 def refresh_model_limits(access_key, secret_key, security_token,
-                         timeout=15.0):
+                         timeout=15.0, *, deadline=None):
     """从上游拉模型真值：限值 + 图片能力 + **模型白名单**（TTL 1h）。
 
     三个来源、各管一段，别混：
@@ -1863,8 +1894,11 @@ def refresh_model_limits(access_key, secret_key, security_token,
         # ---- 一、白名单 + 图片能力：以 builtin 目录为准 ----
         try:
             listing = builtin_models(access_key, secret_key, security_token,
-                                     timeout=timeout) or []
+                                     timeout=timeout,
+                                     **_deadline_kwargs(deadline)) or []
             builtin_ok = True
+        except DeadlineExceeded:
+            raise
         except Exception:                  # noqa: BLE001 —— 目录失败不影响限值
             listing = []
             builtin_ok = False
@@ -1872,7 +1906,8 @@ def refresh_model_limits(access_key, secret_key, security_token,
 
         # ---- 二、限值与元数据：gpts.models[] ----
         agents = agent_center_agents(access_key, secret_key, security_token,
-                                     timeout=timeout) or {}
+                                     timeout=timeout,
+                                     **_deadline_kwargs(deadline)) or {}
         agent_list = agents.get("agents") or []
         agent_id = next((a.get("agent_id") for a in agent_list
                          if isinstance(a, dict)
@@ -1888,7 +1923,8 @@ def refresh_model_limits(access_key, secret_key, security_token,
             return
         detail = agent_center_agent_detail(access_key, secret_key,
                                            security_token, agent_id,
-                                           timeout=timeout) or {}
+                                           timeout=timeout,
+                                           **_deadline_kwargs(deadline)) or {}
         models = ((detail.get("gpts") or {}).get("models")) or []
         fresh = 0
         for item in models:
@@ -1926,6 +1962,8 @@ def refresh_model_limits(access_key, secret_key, security_token,
             _qlog("model truth refreshed from AgentCenter: %d limit(s), "
                   "%d vision flag(s), %d new model(s)"
                   % (fresh, vision, added))
+    except DeadlineExceeded:
+        raise
     except Exception:                      # noqa: BLE001 —— 刷新失败保留旧值
         pass
 
@@ -2337,8 +2375,10 @@ def new_session_id():
 
 
 def heartbeat(access_key, secret_key, security_token, session_id, status,
-              timeout=10):
+              timeout=10, *, deadline=None):
     """登记 / 注销一条上游会话名额。返回 ``(ok, detail)``，**不抛**。
+
+    提供 deadline 时，预算耗尽会抛出 DeadlineExceeded。
 
     ``status`` 只能是 busy / idle，且必须走 **query**。实测三种摆法：
       · ``PUT  ?status=busy`` + body ``{}``  → 200 ``{"status":"ok"}``（唯一可用）
@@ -2370,9 +2410,10 @@ def heartbeat(access_key, secret_key, security_token, session_id, status,
                            payload_hash=hashlib.sha256(body).hexdigest())
         req = urllib.request.Request(url + "?status=" + status, data=body,
                                      headers=signed, method="PUT")
-        resp = urllib.request.urlopen(req, timeout=timeout)
-        raw = resp.read(2048)
-        resp.close()
+        with _urlopen(req, timeout, deadline) as resp:
+            raw = _read_response(resp, deadline, 2048)
+    except DeadlineExceeded:
+        raise
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read(512).decode("utf-8", "replace")
@@ -2673,7 +2714,7 @@ def _write_timeout_for(body_bytes):
     return max(1.0, min(CHAT_WRITE_TIMEOUT, CHAT_WRITE_TIMEOUT * 0.5 + extra))
 
 
-def _send_chat_post(url, body, headers, write_timeout, read_timeout):
+def _send_chat_post(url, body, headers, write_timeout, read_timeout, *, deadline=None):
     """发一个 POST，**写 body 与读响应头各用各的超时**。
 
     为什么要自己发而不是 ``urllib.request.urlopen``：那个函数的 timeout 是
@@ -2702,6 +2743,23 @@ def _send_chat_post(url, body, headers, write_timeout, read_timeout):
 
     失败时抛 urllib 的同类异常（URLError / HTTPError），调用方不用改。
     """
+    if deadline is not None:
+        # Chat has always connected directly; unlike the urllib auxiliary
+        # calls, it does not consult the system proxy configuration.
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            return ca_upstream_pool.urlopen(req, timeout=read_timeout,
+                                            write_timeout=write_timeout,
+                                            deadline=deadline)
+        except DeadlineExceeded:
+            raise
+        except urllib.error.URLError:
+            raise
+        except (socket.timeout, TimeoutError) as exc:
+            raise urllib.error.URLError("socket timeout: %s" % exc) from exc
+        except OSError as exc:
+            raise urllib.error.URLError("connection failed: %s" % exc) from exc
+
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -2893,7 +2951,7 @@ def _retry_after_hint(exc, code):
 def open_chat(access_key, secret_key, security_token, model, messages,
               max_tokens=256, stream=True, timeout=None, extra=None,
               tools=None, tool_choice=None, session_id=None,
-              idle_timeout=None, session_retry=None):
+              idle_timeout=None, session_retry=None, *, deadline=None):
     """建立一次推理连接，**不读响应体**。返回 (status, resp, text)。
 
     - 200：resp 是未读的响应句柄，**调用方负责 close()**；text 为空串。
@@ -2908,6 +2966,8 @@ def open_chat(access_key, secret_key, security_token, model, messages,
     ``timeout`` 管到响应头为止；``idle_timeout``（可选）在拿到响应头后把
     socket 读超时切到该值，供整条流使用。
     """
+    if deadline is not None:
+        deadline.check()
     timeout = CHAT_TIMEOUT if timeout is None else timeout
     body = json.dumps(chat_body(model, messages, max_tokens=max_tokens,
                                 stream=stream, extra=extra, tools=tools,
@@ -2937,14 +2997,12 @@ def open_chat(access_key, secret_key, security_token, model, messages,
                              stream=stream, model=model,
                              session_id=session_id,
                              session_retry=session_retry, msg_id=msg_id)
-        req = urllib.request.Request(CHAT_PATH, data=body, headers=fresh,
-                                     method="POST")
         # 写 body 的预算按体积给：上游读 body 的时间随体积增长，而写阶段的
         # socket 超时是「单次 sendall 卡住多久」的上限 —— 大 body 更容易把
         # 对端的 TCP 接收窗口填满（见 _send_chat_post 的注释）。
         write_timeout = _write_timeout_for(len(body))
         return _send_chat_post(CHAT_PATH, body, fresh, write_timeout,
-                                timeout)
+                               timeout, **_deadline_kwargs(deadline))
 
     def _poll_queue(info):
         """按服务端节奏轮询一次 trace-queue。返回 (状态, 新info或None)。"""
@@ -2958,8 +3016,9 @@ def open_chat(access_key, secret_key, security_token, model, messages,
         poll_headers = aksk_sign(access_key, secret_key, "GET", url, {},
                                  poll_headers)
         req = urllib.request.Request(url, headers=poll_headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as r:
-            payload = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        with _urlopen(req, 15, deadline) as r:
+            raw = _read_response(r, deadline)
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
         if not isinstance(payload, dict):
             return "queued", info
         for key in ("retry_after",):
@@ -2979,13 +3038,14 @@ def open_chat(access_key, secret_key, security_token, model, messages,
             if security_token:
                 h["X-Security-Token"] = security_token
             h = aksk_sign(access_key, secret_key, "DELETE", url, {}, h)
-            urllib.request.urlopen(
-                urllib.request.Request(url, headers=h, method="DELETE"),
-                timeout=10).close()
+            _urlopen(urllib.request.Request(url, headers=h, method="DELETE"),
+                     10, deadline).close()
+        except DeadlineExceeded:
+            raise
         except Exception:                     # noqa: BLE001 —— 取消失败无所谓
             pass
 
-    deadline = time.time() + QUEUE_MAX_WAIT
+    queue_end = time.monotonic() + QUEUE_MAX_WAIT
     get_failures = 0
     while True:
         try:
@@ -3023,22 +3083,33 @@ def open_chat(access_key, secret_key, security_token, model, messages,
                   % (info["trace_id"], info["retry_after"], info["length"],
                      info["wait"]))
             status = "queued"
-            while status not in ("promoted", "not_found") and get_failures < 3:
-                now = time.time()
-                if now >= deadline:
-                    _qlog("gave up after %.0fs cap (trace=%s)"
-                          % (QUEUE_MAX_WAIT, info["trace_id"]))
-                    _cancel_queue(info["trace_id"])
-                    return 429, None, (
-                        "429 queued upstream; promotion did not arrive "
-                        "within %.0fs" % QUEUE_MAX_WAIT)
-                # 最多睡到上限为止：服务端给的间隔可能比网关能等的时间长。
-                time.sleep(min(info["retry_after"], deadline - now))
-                try:
-                    status, info = _poll_queue(info)
-                except Exception as exc:       # noqa: BLE001 —— GET 失败可重试
-                    get_failures += 1
-                    _qlog("poll failed (%d/3): %r" % (get_failures, exc))
+            with (deadline.phase("queue") if deadline is not None
+                  else contextlib.nullcontext()):
+                while status not in ("promoted", "not_found") and get_failures < 3:
+                    seconds_left = queue_end - time.monotonic()
+                    if seconds_left <= 0:
+                        _qlog("gave up after %.0fs cap (trace=%s)"
+                              % (QUEUE_MAX_WAIT, info["trace_id"]))
+                        _cancel_queue(info["trace_id"])
+                        return 429, None, (
+                            "429 queued upstream; promotion did not arrive "
+                            "within %.0fs" % QUEUE_MAX_WAIT)
+                    delay = min(info["retry_after"], seconds_left)
+                    if deadline is None:
+                        time.sleep(delay)
+                    else:
+                        deadline.sleep(delay)
+                        if time.monotonic() >= queue_end:
+                            continue
+                    try:
+                        status, info = _poll_queue(info)
+                    except DeadlineExceeded:
+                        raise
+                    except Exception as exc:   # noqa: BLE001 —— GET 失败可重试
+                        get_failures += 1
+                        _qlog("poll failed (%d/3): %r" % (get_failures, exc))
+                if deadline is not None:
+                    deadline.check()
             if status != "promoted":
                 _qlog("left queue without promotion (status=%s, failures=%d)"
                       % (status, get_failures))
@@ -3048,6 +3119,12 @@ def open_chat(access_key, secret_key, security_token, model, messages,
             continue          # promoted：原样重发（循环顶重签新请求）
         if idle_timeout is not None:
             apply_stream_idle_timeout(resp, idle_timeout)
+        if deadline is not None:
+            try:
+                deadline.check()
+            except DeadlineExceeded:
+                resp.close()
+                raise
         return getattr(resp, "status", 200), resp, ""
 
 
@@ -3246,7 +3323,7 @@ def _buffered_payload(fp, resp=None):
 
 
 def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
-             idle_timeout=None, max_idle=None):
+             idle_timeout=None, max_idle=None, *, deadline=None):
     """逐行吐出上游 SSE 文本（含行尾换行）。resp 的生命周期由调用方管。
 
     ``abort_check`` 每读一块前问一次，为真就抛 ``ChatAborted`` —— 客户端走了
@@ -3264,6 +3341,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
     连接。``max_idle`` 次连续空等之后才认定上游卡死（抛 ``UpstreamBroken``）。
     **注意这里绝不动 socket 的读超时** —— 原因见 ``_wait_readable``。
     """
+    if deadline is None:
+        deadline = getattr(resp, "_deadline", None)
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     buf = ""
     total = 0
@@ -3288,14 +3367,19 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
     last_data_at = time.time()
 
     while True:
+        if deadline is not None:
+            deadline.check()
         if abort_check is not None and abort_check():
             raise ChatAborted("client gone")
         if sock is not None and idle_timeout:
             # 把 resp 与 resp.fp 一起传进去：光看 socket 会把「已经在 Python
             # 缓冲里的字节」当成静默（见 _wait_readable）；只看「缓冲里有字节」
             # 又会被 chunked 的分帧 CRLF 骗到（见 _buffered_payload）。
-            ready = _wait_readable(sock, idle_timeout,
+            wait = idle_timeout if deadline is None else deadline.limit(idle_timeout)
+            ready = _wait_readable(sock, wait,
                                    getattr(resp, "fp", None), resp)
+            if deadline is not None:
+                deadline.check()
             if ready is None:
                 # 等不了（假对象 / 已关闭 / 没 fileno）：放弃心跳，退回阻塞读。
                 # 宁可少一条心跳，也不要在这里抛错把好好的流弄断。
@@ -3316,6 +3400,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
                 piece = resp.read1(read_size)
             except AttributeError:      # 老版本 http.client 没有 read1
                 piece = resp.read(read_size)
+        except DeadlineExceeded:
+            raise
         except (http.client.HTTPException, OSError) as exc:
             # 走到这里说明连接真的坏了，或者撞上了 open_chat 设的兜底读超时
             # （默认 300s，只在半帧里卡住时才会触发）。**不能在这里发心跳
@@ -3324,6 +3410,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
             # IncompleteRead 是 HTTPException 但不是 OSError，两个都要接。
             piece = getattr(exc, "partial", b"") or b""
             failed = exc
+        if deadline is not None:
+            deadline.check()
         if piece:
             idle_streak = 0
             last_data_at = time.time()
@@ -3335,6 +3423,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
                 if cut < 0:
                     break
                 line, buf = buf[:cut + 1], buf[cut + 1:]
+                if deadline is not None:
+                    deadline.check()
                 yield line
         if failed is not None:
             stats["truncated"] = True
@@ -3346,6 +3436,8 @@ def iter_sse(resp, abort_check=None, read_size=8192, stats=None,
             break
     buf += decoder.decode(b"", True)
     if buf:
+        if deadline is not None:
+            deadline.check()
         yield buf
 
 

@@ -1,0 +1,206 @@
+"""Loopback coverage for first-frame deadline transport; no external services."""
+
+import contextlib
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+from itertools import repeat
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import ca_codearts as C
+from ca_deadline import Deadline, DeadlineExceeded
+import ca_upstream_pool as U
+
+
+def _read_request(sock):
+    # Read only the headers. The upload fixture intentionally does not drain
+    # the body; ordinary fixtures send requests without a body or small JSON.
+    data = b""
+    while b"\r\n\r\n" not in data:
+        part = sock.recv(4096)
+        if not part:
+            raise EOFError("peer closed before completing request headers")
+        data += part
+    headers, _, body = data.partition(b"\r\n\r\n")
+    return headers, body
+
+
+@contextlib.contextmanager
+def _upstream(*handlers):
+    stopped = threading.Event()
+    errors = []
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+
+        def serve():
+            try:
+                for handler in handlers:
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(3)
+                        handler(conn, stopped)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield "http://127.0.0.1:%d" % listener.getsockname()[1]
+        finally:
+            stopped.set()
+            thread.join(3.5)
+        if thread.is_alive():
+            raise AssertionError("loopback server did not stop")
+        if errors:
+            raise errors[0]
+
+
+class _WatchdogDeadline(Deadline):
+    """Leave socket operation timeouts untouched to exercise active shutdown."""
+
+    def limit(self, seconds):
+        if seconds is None:
+            return super().limit(seconds)
+        self.check()
+        return seconds
+
+
+class DeadlineTransportTests(unittest.TestCase):
+    def _deadline(self, seconds=0.40):
+        deadline = _WatchdogDeadline(seconds)
+        self.addCleanup(deadline.close)
+        return deadline
+
+    def _expired_at(self, deadline, stage, action):
+        with self.assertRaises(DeadlineExceeded) as caught:
+            action()
+        self.assertEqual(caught.exception.stage, stage)
+        self.assertLess(time.monotonic() - deadline.started_at, deadline.seconds + 0.8)
+
+    def test_closed_first_attempt_then_stalled_upload(self):
+        saw_second = threading.Event()
+
+        def close_first(sock, stopped):
+            _read_request(sock)
+            stopped.wait(0.12)  # spend some of the same budget on attempt one
+
+        def stall_upload(sock, stopped):
+            self.assertIn(b"POST ", _read_request(sock)[0])
+            saw_second.set()
+            stopped.wait(2.5)
+
+        with _upstream(close_first, stall_upload) as url:
+            deadline = self._deadline(0.65)
+            with self.assertRaises(urllib.error.URLError):
+                C._send_chat_post(url, b"{}", {}, 3, 3, deadline=deadline)
+            # Winsock can buffer a large single loopback write, even with
+            # small socket buffers. Keep sending without growing memory.
+            req = urllib.request.Request(url, data=repeat(b"x" * (256 * 1024)),
+                                         method="POST")
+            self._expired_at(deadline, "upload", lambda: U.urlopen(
+                req, timeout=3, write_timeout=3, deadline=deadline))
+            self.assertTrue(saw_second.is_set())
+            self.assertIn("connect_ms", deadline.summary())
+            self.assertIn("headers_ms", deadline.summary())
+
+    def test_partial_response_headers(self):
+        def partial(sock, stopped):
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event")
+            stopped.wait(2.5)
+
+        with _upstream(partial) as url:
+            deadline = self._deadline()
+            self._expired_at(deadline, "headers", lambda: U.urlopen(
+                urllib.request.Request(url), timeout=3, deadline=deadline))
+
+    def test_stalled_tls_handshake(self):
+        def stall(sock, stopped):
+            self.assertTrue(sock.recv(4096))  # receive ClientHello; never reply
+            stopped.wait(2.5)
+
+        with _upstream(stall) as url:
+            deadline = self._deadline(0.75)
+            req = urllib.request.Request(url.replace("http:", "https:"))
+            self._expired_at(deadline, "connect", lambda: U.urlopen(
+                req, timeout=3, deadline=deadline))
+
+    def test_partial_chunk_or_trickle_does_not_produce_a_frame(self):
+        for partial_chunk in (True, False):
+            with self.subTest(partial_chunk=partial_chunk):
+                def send(sock, stopped):
+                    _read_request(sock)
+                    sock.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                                 b"Transfer-Encoding: chunked\r\n\r\n")
+                    try:
+                        if partial_chunk:
+                            sock.sendall(b"fe")  # block inside chunk-size readline
+                            stopped.wait(2.5)
+                        else:
+                            while not stopped.wait(0.02):
+                                sock.sendall(b"1\r\nx\r\n")  # no complete SSE line
+                    except OSError:
+                        pass  # client actively shut the connection down
+
+                with _upstream(send) as url:
+                    deadline = self._deadline()
+                    with U.urlopen(urllib.request.Request(url), timeout=3,
+                                   deadline=deadline) as resp:
+                        with deadline.phase("first_frame"):
+                            self._expired_at(deadline, "first_frame", lambda: next(
+                                C.iter_sse(resp)))
+
+    def test_finish_stops_watchdog_and_releases_connection_for_reuse(self):
+        def persistent(sock, stopped):
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nx\n")
+            stopped.wait(0.55)
+            sock.sendall(b"y\n")
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
+                         b"Connection: close\r\n\r\nz")
+
+        with mock.patch.dict(U.os.environ, {"WB_UPSTREAM_KEEPALIVE": "1"}):
+            with _upstream(persistent) as url:
+                req = urllib.request.Request(url)
+                deadline = self._deadline()
+                with U.urlopen(req, timeout=3, deadline=deadline) as resp:
+                    lines = C.iter_sse(resp)
+                    self.assertEqual(next(lines), "x\n")
+                    deadline.finish()
+                    self.assertEqual(list(lines), ["y\n"])
+                with U.urlopen(req, timeout=3, deadline=self._deadline()) as resp:
+                    self.assertEqual(resp.read(), b"z")
+
+    def test_dns_wait_is_bounded(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_lookup(*args):
+            started.set()
+            release.wait(2.5)
+            return []
+
+        try:
+            with mock.patch.object(U.socket, "getaddrinfo", blocked_lookup):
+                deadline = self._deadline()
+                self._expired_at(deadline, "connect", lambda: U.urlopen(
+                    urllib.request.Request("http://dns.test"), timeout=3,
+                    deadline=deadline))
+                self.assertTrue(started.is_set())
+        finally:
+            release.set()
+
+
+if __name__ == "__main__":
+    unittest.main()

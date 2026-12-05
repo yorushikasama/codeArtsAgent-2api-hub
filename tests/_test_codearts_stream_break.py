@@ -236,6 +236,14 @@ check("断流不伪装成正常结束（不补 finish_reason=stop）",
 check("断流发明确的 error 帧", '"upstream_error"' in _sse, _sse[-300:])
 check("断点补 [DONE]", _sse.endswith("data: [DONE]\n\n"), _sse[-40:])
 
+# Even metadata commits HTTP 200; replaying after it can duplicate frames.
+_role_only = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+_h, _sse = _run([_Lease([_role_only], 1), _Lease([_tail], None)])
+check("仅发了 role 的 200 流断开也不重开", _h.open_calls == 1, _h.open_calls)
+check("仅发了 role 后断流仍发错误，不拼另一条回复",
+      _h.status == 200 and '"upstream_error"' in _sse and "好" not in _sse,
+      _sse[-300:])
+
 # 2c-1. 「静默 60 秒被切」和「网络抖动」不是一回事：上游对没有输出的连接按
 # 空闲超时收掉，同一个请求会一直在同一处被切，客户端自动重试就表现成
 # 「反复回复同一句话」。错误文案必须直接给出改法，否则上层只会原样重试。

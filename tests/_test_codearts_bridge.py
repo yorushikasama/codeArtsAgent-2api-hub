@@ -142,7 +142,7 @@ class _StubLease:
 
 
 def _stub_open_lease(payload, model, messages, max_tokens, fail=None,
-                     anthropic=False):
+                     anthropic=False, *, deadline=None):
     return None, _StubLease(_CHAT_RAW)
 
 

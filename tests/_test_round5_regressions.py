@@ -342,8 +342,8 @@ _m_ok = list(PR.stream_messages_events(
 check("正常收尾时 Messages 仍然发 message_stop",
       any(b"event: message_stop" in f for f in _m_ok), len(_m_ok))
 
-for _name in ("_handle_codearts_chat_stream", "_responses_codearts_stream",
-              "_messages_codearts_stream"):
+for _name in ("_codearts_chat_stream", "_responses_codearts_sse",
+              "_messages_codearts_sse"):
     _k = _src.find("def " + _name)
     _nxt = _src.find("\n    def ", _k + 10)
     _body = _src[_k:_nxt if _nxt > 0 else len(_src)]
@@ -636,7 +636,7 @@ check("空流最后是 response.completed",
 
 section("12. 重开失败只写帧内错误，不再塞整个 HTTP 响应")
 
-_i = _src.find("def _handle_codearts_chat_stream(")
+_i = _src.find("def _codearts_chat_stream(")
 _j = _src.find("\n    def ", _i + 10)
 _stream_body = _src[_i:_j] if _i >= 0 else ""
 check("**chat 流式的重开轮用 defer_errors=True**（不在流里写 HTTP）",
@@ -665,7 +665,7 @@ check("_reply_deferred 按协议选信封",
 
 section("13. 首帧前的异常回干净的 HTTP 错误码")
 
-for _name13 in ("_responses_codearts_stream", "_messages_codearts_stream"):
+for _name13 in ("_responses_codearts_sse", "_messages_codearts_sse"):
     _k13 = _src.find("def " + _name13)
     _nxt13 = _src.find("\n    def ", _k13 + 10)
     _body13 = _src[_k13:_nxt13 if _nxt13 > 0 else len(_src)]
@@ -682,7 +682,7 @@ for _name13 in ("_responses_codearts_stream", "_messages_codearts_stream"):
 
 section("14. 名额与 idle 排在 [DONE] 之后")
 
-_i14 = _src.find("def _handle_codearts_chat_stream(")
+_i14 = _src.find("def _codearts_chat_stream(")
 _j14 = _src.find("\n    def ", _i14 + 10)
 _body14 = _src[_i14:_j14]
 check("**正常收尾的标记由本轮自己在 finally 之前算**",
