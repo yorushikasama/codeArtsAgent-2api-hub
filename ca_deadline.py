@@ -21,6 +21,9 @@ class Deadline:
         self._end = self.started_at + seconds
         self.first_frame_at = None
         self.attempts = 0
+        # One record per inference POST, including queue resends and stale
+        # connections. Only the request thread appends/reads these counters.
+        self.uploads = []
         self.account = None
         self._lock = threading.Lock()
         self._timer = None

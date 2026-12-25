@@ -69,7 +69,7 @@ import urllib.request
 
 import ca_env
 import ca_upstream_pool
-from ca_deadline import DeadlineExceeded
+from ca_deadline import Deadline, DeadlineExceeded
 
 # ---------------------------------------------------------------------------
 # 环境常量（prod / cn-north-4）
@@ -679,13 +679,13 @@ GATEWAY_USER_AGENT = "CodeAgent3.0-Kernel"
 #: 26.10.1、两处 AgentCenter 头写 26.10.0，同一份代码里三个值，谁也不知道
 #: 该跟哪个。
 #:
-#: 2026-11-03 逆向本机 ``CodeArts Agent 26.10.100`` 得到的真值：版本号来自
-#: 扩展 package.json 的 ``version``（`Br()` 读的就是它），请求头里
-#: ``plugin-version`` / ``ide-version`` 都取这个值。
+#: 本机 CodeArts Agent 扩展 package.json 的 ``version``（`Br()` 读的就是它），
+#: 请求头里的 ``plugin-version`` / ``ide-version`` 都取这个值。2026-12-25
+#: 本机更新到 26.12.200 后同步此身份字段。
 #:
 #: 这些头是**纯身份元数据**，上游不据它鉴权（实测改成别的值照样 200），
 #: 所以升版本不会影响可用性；保持一致只是为让日志/排障对得上真实客户端。
-GATEWAY_CLIENT_VERSION = "26.10.100"
+GATEWAY_CLIENT_VERSION = "26.12.200"
 
 
 def _local_client_ip():
@@ -906,6 +906,7 @@ _DIRECTORY_MIN_FOR_TRUST = 5
 
 #: 模型名集合与大小写索引需一起更新：目录刷新和聊天请求可能并发。
 _MODEL_REGISTRY_LOCK = threading.RLock()
+_BUILTIN_DIRECTORY_GENERATION = 0
 
 
 def known_models():
@@ -938,6 +939,7 @@ def register_builtin_models(raw_list):
     空目录（``raw_list`` 为空）这一轮**什么都不断言**：既不加也不删 ——
     上游偶尔回空列表，把它当成「所有模型都下架了」会让整条链路瞬间 404。
     """
+    global _BUILTIN_DIRECTORY_GENERATION
     enabled = []
     added = 0
     vision = 0
@@ -964,6 +966,7 @@ def register_builtin_models(raw_list):
             already.add(folded)
             added += 1
         if enabled:
+            _BUILTIN_DIRECTORY_GENERATION += 1
             fresh = set(str(raw.get("model_id") or "").strip().lower()
                         for raw in enabled)
             # 上游分页/灰度异常时可能只回一部分，那种「没看见」不是下架。
@@ -1044,6 +1047,10 @@ CHAT_TIMEOUT = ca_env.number("CODEARTS_CHAT_TIMEOUT", 180.0, minimum=1.0)
 #: 读完」的时间，不是「上游出第一个字节」的时间。
 CHAT_WRITE_TIMEOUT = ca_env.number("CODEARTS_CHAT_WRITE_TIMEOUT", 300.0,
                                     minimum=10.0)
+
+#: 流式推理上传连续无写入进度的秒数，0 关闭停滞保护，仍受写入和首帧总预算限制。
+CHAT_UPLOAD_STALL = ca_env.number("CODEARTS_CHAT_UPLOAD_STALL", 60.0,
+                                  minimum=0.0, zero_ok=True)
 
 BUILTIN_MODELS_PATH = "/v1/model/builtin"
 
@@ -1745,37 +1752,95 @@ THINKING_STRENGTHS_SEED = {
 THINKING_STRENGTHS_TTL = 3600.0
 
 _THINKING_STRENGTHS_LOCK = threading.Lock()
-_THINKING_STRENGTHS = {}      # model -> (expires_at, strengths 元组或 None)
+_THINKING_STRENGTHS = {}      # model -> (expires_at, strengths, verified)
+_METADATA_RETRY_SECONDS = 15.0
+
+
+class _MetadataRefresh:
+    """One background refresh at a time, with no queue behind it."""
+
+    def __init__(self, name):
+        self.name = name
+        self.lock = threading.Lock()
+        self.running = False
+        self.retry_at = 0.0
+
+    def start(self, fetch, timeout, still_stale):
+        with self.lock:
+            if self.running or time.monotonic() < self.retry_at or not still_stale():
+                return
+            self.running = True
+
+        def run():
+            ok = False
+            deadline = Deadline(timeout)
+            try:
+                ok = fetch(deadline)
+            except Exception:                  # noqa: BLE001 — keep the last good data
+                pass
+            finally:
+                deadline.close()
+                with self.lock:
+                    self.retry_at = 0.0 if ok else time.monotonic() + _METADATA_RETRY_SECONDS
+                    self.running = False
+
+        try:
+            threading.Thread(target=run, daemon=True, name=self.name).start()
+        except RuntimeError:
+            with self.lock:
+                self.retry_at = time.monotonic() + _METADATA_RETRY_SECONDS
+                self.running = False
+
+
+_THINKING_REFRESH = _MetadataRefresh("codearts-thinking-refresh")
+_MODEL_LIMITS_REFRESH = _MetadataRefresh("codearts-model-limits-refresh")
+
+
+def _fetch_thinking_strengths(cred, model, timeout, deadline):
+    info = thinking_variants(*cred, [model], timeout=timeout,
+                             **_deadline_kwargs(deadline)).get(model)
+    if deadline is not None:
+        deadline.check()
+    if info is None:
+        return None
+    resolved = tuple(str(x) for x in (info.get("strengths") or []))
+    with _THINKING_STRENGTHS_LOCK:
+        _THINKING_STRENGTHS[model] = (time.time() + THINKING_STRENGTHS_TTL, resolved, True)
+    return resolved
 
 
 def refresh_thinking_strengths(access_key, secret_key, security_token,
-                               model, timeout=8.0, *, deadline=None):
-    """查一个模型的思考档位白名单：tuple（可为空）或 None（未知）。
-
-    带 TTL 缓存；上游拉取失败时回落到种子表 —— 种子来自官方客户端本地缓存，
-    比「查不到就照发 effort」安全：官方自己就不给这些模型开档位。
-    """
+                               model, timeout=8.0, *, deadline=None, allow_stale=False):
+    """查模型档位：空 tuple 是已确认无档位，None 是未知。"""
     model = str(model or "")
-    now = time.time()
+    cred = access_key, secret_key, security_token
     with _THINKING_STRENGTHS_LOCK:
         hit = _THINKING_STRENGTHS.get(model)
-        if hit and hit[0] > now:
+        if hit and hit[0] > time.time():
             return hit[1]
-    resolved = None
+    if allow_stale and hit and hit[2]:
+        def still_stale():
+            with _THINKING_STRENGTHS_LOCK:
+                return _THINKING_STRENGTHS.get(model) is hit and hit[0] <= time.time()
+
+        _THINKING_REFRESH.start(
+            lambda budget: _fetch_thinking_strengths(cred, model, timeout, budget) is not None,
+            timeout, still_stale)
+        return hit[1]
     try:
-        info = thinking_variants(access_key, secret_key, security_token,
-                                 [model], timeout=timeout,
-                                 **_deadline_kwargs(deadline)).get(model)
-        if info is not None:
-            resolved = tuple(str(x) for x in (info.get("strengths") or []))
+        resolved = _fetch_thinking_strengths(cred, model, timeout, deadline)
+        if resolved is not None:
+            return resolved
     except DeadlineExceeded:
         raise
-    except Exception:                      # noqa: BLE001 —— 网络失败回落种子
-        resolved = None
-    if resolved is None:
-        resolved = THINKING_STRENGTHS_SEED.get(model)
+    except Exception:                          # noqa: BLE001 — fall back without poisoning the cache
+        pass
     with _THINKING_STRENGTHS_LOCK:
-        _THINKING_STRENGTHS[model] = (now + THINKING_STRENGTHS_TTL, resolved)
+        hit = _THINKING_STRENGTHS.get(model)
+        if hit and hit[2]:
+            return hit[1]
+        resolved = THINKING_STRENGTHS_SEED.get(model)
+        _THINKING_STRENGTHS[model] = (time.time() + _METADATA_RETRY_SECONDS, resolved, False)
     return resolved
 
 
@@ -1870,7 +1935,7 @@ def model_truth_meta(model_id):
 
 
 def refresh_model_limits(access_key, secret_key, security_token,
-                         timeout=15.0, *, deadline=None):
+                         timeout=15.0, *, deadline=None, allow_stale=False):
     """从上游拉模型真值：限值 + 图片能力 + **模型白名单**（TTL 1h）。
 
     三个来源、各管一段，别混：
@@ -1890,22 +1955,40 @@ def refresh_model_limits(access_key, secret_key, security_token,
     收录只认 ``enable=true``：``enable=false`` 是上游的停用标记。**不按
     ``display_enabled`` 过滤** —— 那是「官方界面展不展示」，不是「能不能用」。
     """
-    now = time.time()
-    if now - _MODEL_LIMITS_REFRESHED_AT[0] < MODEL_LIMITS_TTL:
-        return
+    def stale():
+        return time.time() - _MODEL_LIMITS_REFRESHED_AT[0] >= MODEL_LIMITS_TTL
+
+    if not stale():
+        return True
+    if allow_stale and _MODEL_LIMITS_REFRESHED_AT[0]:
+        # 这里已有一次完整刷新。后台另计预算，不占用本次推理的首帧时间。
+        _MODEL_LIMITS_REFRESH.start(
+            lambda budget: refresh_model_limits(
+                access_key, secret_key, security_token, timeout=timeout, deadline=budget),
+            timeout, stale)
+        return True
     try:
         # ---- 一、白名单 + 图片能力：以 builtin 目录为准 ----
+        with _MODEL_REGISTRY_LOCK:
+            generation = _BUILTIN_DIRECTORY_GENERATION
         try:
             listing = builtin_models(access_key, secret_key, security_token,
                                      timeout=timeout,
                                      **_deadline_kwargs(deadline)) or []
-            builtin_ok = True
         except DeadlineExceeded:
             raise
         except Exception:                  # noqa: BLE001 —— 目录失败不影响限值
             listing = []
-            builtin_ok = False
-        _, added, vision = register_builtin_models(listing)
+        if deadline is not None:
+            deadline.check()
+        with _MODEL_REGISTRY_LOCK:
+            # 面板强刷或未知模型准入若已发布有效目录，不用晚到的旧请求覆盖它。
+            if generation == _BUILTIN_DIRECTORY_GENERATION:
+                enabled, added, vision = register_builtin_models(listing)
+                builtin_ok = bool(enabled)
+            else:
+                added = vision = 0
+                builtin_ok = False
 
         # ---- 二、限值与元数据：gpts.models[] ----
         agents = agent_center_agents(access_key, secret_key, security_token,
@@ -1919,15 +2002,17 @@ def refresh_model_limits(access_key, secret_key, security_token,
                         agent_list[0].get("agent_id") if agent_list else None)
         if not agent_id:
             if builtin_ok:
-                _MODEL_LIMITS_REFRESHED_AT[0] = now
+                _MODEL_LIMITS_REFRESHED_AT[0] = time.time()
             if added:
                 _qlog("model catalogue: +%d new model(s): %s"
                       % (added, ", ".join(sorted(_EXTRA_MODELS_SEEN))))
-            return
+            return builtin_ok
         detail = agent_center_agent_detail(access_key, secret_key,
                                            security_token, agent_id,
                                            timeout=timeout,
                                            **_deadline_kwargs(deadline)) or {}
+        if deadline is not None:
+            deadline.check()
         models = ((detail.get("gpts") or {}).get("models")) or []
         fresh = 0
         for item in models:
@@ -1960,15 +2045,19 @@ def refresh_model_limits(access_key, secret_key, security_token,
                 BUILTIN_MODEL_LIMITS[mid] = (inp, out)
                 fresh += 1
         if fresh or vision or added:
-            _MODEL_LIMITS_REFRESHED_AT[0] = now
             _reset_model_index()
             _qlog("model truth refreshed from AgentCenter: %d limit(s), "
                   "%d vision flag(s), %d new model(s)"
                   % (fresh, vision, added))
+        # A partial update is useful, but must not defer the failed source for an hour.
+        if builtin_ok and fresh:
+            _MODEL_LIMITS_REFRESHED_AT[0] = time.time()
+            return True
     except DeadlineExceeded:
         raise
     except Exception:                      # noqa: BLE001 —— 刷新失败保留旧值
         pass
+    return False
 
 
 def _reset_model_index():
@@ -1986,7 +2075,7 @@ def thinking_strengths_for(model):
     now = time.time()
     with _THINKING_STRENGTHS_LOCK:
         hit = _THINKING_STRENGTHS.get(model)
-        if hit and hit[0] > now:
+        if hit and (hit[2] or hit[0] > now):
             return hit[1]
     return THINKING_STRENGTHS_SEED.get(model)
     return out
@@ -2701,10 +2790,8 @@ class UpstreamBroken(Exception):
 def _write_timeout_for(body_bytes):
     """写一个 body 要给 socket 多少秒。
 
-    上游把 body 读完的时间随体积增长（线上实测：1.3MB 直连 6.7s；带 66 个
-    工具 schema + 43 万 token 历史的真实请求要 9~21s）。写不出来时 socket
-    会**立刻**报错（对端 RST 或窗口耗尽），不会白等到超时 —— 所以按体积
-    给预算不会让失败变慢，只是让「本来能写完」的请求别被误杀。
+    写入受本地发送缓冲、网络和对端读速影响。这里限制整次 body 写入时间，
+    有首帧预算时还会单独限制连续无进度的时间。
 
     线性放大：每 256KB 加 5 秒，下限 CHAT_WRITE_TIMEOUT 的一半，上限
     CHAT_WRITE_TIMEOUT 本身。
@@ -2729,12 +2816,9 @@ def _send_chat_post(url, body, headers, write_timeout, read_timeout, *, deadline
     protocol`` 6 次、nginx 502 五例），上游一次明确拒绝都没有；同期 body
     < 100k 字符的小请求 1187 个**零失败**。
 
-    机制要说准，否则会修错地方：**socket 的超时是「每次操作」的上限，不是
-    累计**。``sendall`` 一口气写 1.2MB 只要 2.4 秒（线上实测），所以
-    ``write operation timed out`` **不是**「写 body 写了 120 秒」，而是
-    **单次 sendall 卡了 120 秒** —— 对端 TCP 接收窗口被填满而它不读
-    （上游读超大 body 要 9~21 秒）。大 body 填满窗口的时间窗更长，所以
-    更容易撞上。
+    整包 ``sendall`` 的一次超时无法反映已写入多少字节。带首帧预算的流式
+    推理按小段调用 ``send``，每次实际写入后更新进度，写完整个 body 仍共用
+    一份写入预算。没有首帧预算的直连调用沿用整包发送。
 
     线上时间线（实测）：``start +0s -> write timeout +127s -> budget
     exhausted +231s``。一次失败的尝试吃掉 127 秒，而 ``urlopen`` 的
@@ -2753,6 +2837,7 @@ def _send_chat_post(url, body, headers, write_timeout, read_timeout, *, deadline
         try:
             return ca_upstream_pool.urlopen(req, timeout=read_timeout,
                                             write_timeout=write_timeout,
+                                            upload_stall=CHAT_UPLOAD_STALL,
                                             deadline=deadline)
         except DeadlineExceeded:
             raise
@@ -3000,9 +3085,7 @@ def open_chat(access_key, secret_key, security_token, model, messages,
                              stream=stream, model=model,
                              session_id=session_id,
                              session_retry=session_retry, msg_id=msg_id)
-        # 写 body 的预算按体积给：上游读 body 的时间随体积增长，而写阶段的
-        # socket 超时是「单次 sendall 卡住多久」的上限 —— 大 body 更容易把
-        # 对端的 TCP 接收窗口填满（见 _send_chat_post 的注释）。
+        # 按最终签名用的 UTF-8 字节数分配整次写入预算。
         write_timeout = _write_timeout_for(len(body))
         return _send_chat_post(CHAT_PATH, body, fresh, write_timeout,
                                timeout, **_deadline_kwargs(deadline))

@@ -1,7 +1,9 @@
 """Loopback coverage for first-frame deadline transport; no external services."""
 
 import contextlib
+import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import socket
@@ -126,6 +128,145 @@ class DeadlineTransportTests(unittest.TestCase):
             self.assertTrue(saw_second.is_set())
             self.assertIn("connect_ms", deadline.summary())
             self.assertIn("headers_ms", deadline.summary())
+
+    def test_chat_upload_new_and_reused_preserve_signed_bytes(self):
+        messages = [{"role": "user", "content": "中文" * 4000}]
+        tools = [{"type": "function", "function": {"name": "test_fn",
+                  "parameters": {"type": "object"}}}]
+        expected = json.dumps(C.chat_body("glm-5.3", messages, tools=tools),
+                              ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(expected).hexdigest()
+
+        def persistent(sock, stopped):
+            for _ in range(2):
+                headers, body = _read_request(sock)
+                self.assertEqual(headers.lower().count(b"content-length:"), 1)
+                self.assertIn(b"Content-Length: %d\r\n" % len(expected), headers)
+                self.assertNotIn(b"transfer-encoding:", headers.lower())
+                self.assertIn(b"Accept-Encoding: identity", headers)
+                while len(body) < len(expected):
+                    more = sock.recv(8192)
+                    self.assertTrue(more)
+                    body += more
+                self.assertEqual(body, expected)
+                sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            _read_request(sock)  # auxiliary request on the same deadline
+            sock.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+
+        with _upstream(persistent) as url, mock.patch.object(C, "CHAT_PATH", url), \
+             mock.patch.object(C, "chat_headers", return_value={}) as sign, \
+             mock.patch.object(U, "enabled", return_value=True):
+            deadline = self._deadline(3)
+            for attempt in (1, 2):
+                deadline.attempts = attempt
+                status, resp, _ = C.open_chat("", "", "", "glm-5.3", messages,
+                                               tools=tools, deadline=deadline)
+                self.assertEqual(sign.call_args.args[3], digest)
+                with resp:
+                    self.assertEqual(status, 200)
+                    self.assertEqual(resp.read(), b"x")
+            with U.urlopen(urllib.request.Request(url), deadline=deadline) as resp:
+                resp.read()
+        self.assertEqual([s["reused"] for s in deadline.uploads], [0, 1])
+        for i, stats in enumerate(deadline.uploads, 1):
+            self.assertEqual(stats["attempt"], i)
+            self.assertEqual(stats["body_bytes"], len(expected))
+            self.assertEqual(stats["sent_bytes"], len(expected))
+            self.assertEqual(stats["status"], 200)
+            self.assertGreaterEqual(stats["headers_ms"], 0)
+            self.assertEqual(stats["stalled"], 0)
+            self.assertTrue(all(type(value) is int for value in stats.values()))
+
+    def test_reused_connection_failing_before_body_retries_once(self):
+        def keep_alive(sock, stopped):
+            _read_request(sock)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            self.assertEqual(sock.recv(1), b"")
+
+        def fresh(sock, stopped):
+            _, body = _read_request(sock)
+            if len(body) < 2:
+                body += sock.makefile("rb").read(2 - len(body))
+            self.assertEqual(body, b"{}")
+            sock.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\ny")
+
+        with _upstream(keep_alive, fresh) as url, mock.patch.object(U, "enabled", return_value=True):
+            deadline = self._deadline(3)
+            with U.urlopen(urllib.request.Request(url), deadline=deadline) as resp:
+                self.assertEqual(resp.read(), b"x")
+            original = U._PooledHTTPConnection.request
+            def fail_first(conn, *args, **kwargs):
+                if len(deadline.uploads) == 1:
+                    raise BrokenPipeError()
+                return original(conn, *args, **kwargs)
+            with mock.patch.object(U._PooledHTTPConnection, "request", fail_first), \
+                 C._send_chat_post(url, b"{}", {}, 2, 2, deadline=deadline) as resp:
+                self.assertEqual(resp.read(), b"y")
+        self.assertEqual([(s["reused"], s["sent_bytes"]) for s in deadline.uploads],
+                         [(1, 0), (0, 2)])
+
+    def test_no_progress_discards_connection_before_deadline(self):
+        def stall(sock, stopped):
+            _read_request(sock)
+            stopped.wait(2.5)
+
+        pool = U._KeepAlivePool()
+        with _upstream(stall) as url, mock.patch.object(U, "_POOL", pool), \
+             mock.patch.object(C, "CHAT_UPLOAD_STALL", 0.2):
+            deadline = self._deadline(3)
+            with self.assertRaises(urllib.error.URLError) as caught:
+                C._send_chat_post(url, b"a" * (8 * 1024 * 1024), {}, 3, 3,
+                                  deadline=deadline)
+            self.assertIsInstance(caught.exception.reason, U.UploadTimeout)
+            self.assertFalse(caught.exception.reason.final_write)
+            self.assertGreater(deadline.remaining(), 1)
+            self.assertEqual(pool.stats["discarded"], 1)
+            stats, = deadline.uploads
+            self.assertGreater(stats["sent_bytes"], 0)
+            self.assertLess(stats["sent_bytes"], stats["body_bytes"])
+            self.assertGreaterEqual(stats["max_gap_ms"], 160)
+            self.assertEqual(stats["stalled"], 1)
+
+    def test_partial_writes_reset_only_idle_timer(self):
+        now = 0.0
+        sock = mock.Mock()
+        def send(data):
+            nonlocal now
+            now += 30
+            return min(5, len(data))
+        sock.send.side_effect = send
+        clock = types.SimpleNamespace(monotonic=lambda: now)
+        with mock.patch.object(U, "time", clock):
+            stats = {}
+            deadline = Deadline(210, clock=clock.monotonic)
+            U._send_chat_body(sock, b"x" * 30, deadline, 200, 60, stats)
+            self.assertEqual(stats["body_ms"], 180000)
+            self.assertEqual(stats["max_gap_ms"], 30000)
+            self.assertEqual(stats["sent_bytes"], 30)
+            self.assertEqual(sock.settimeout.call_args.args[0], 50)
+            with self.assertRaises(U.UploadTimeout):
+                U._send_chat_body(sock, b"abcdefgh", Deadline(210, clock=clock.monotonic),
+                                  30, 0, stats)
+            self.assertEqual(stats["stalled"], 0)
+            self.assertEqual(stats["sent_bytes"], 5)
+
+    def test_upload_deadline_and_final_write_timeout(self):
+        sock = mock.Mock()
+        sock.send.side_effect = socket.timeout()
+        now = 0.0
+        deadline = Deadline(3, clock=lambda: now)
+        with self.assertRaises(U.UploadTimeout) as caught:
+            U._send_chat_body(sock, b"last", deadline, 10, 1, {})
+        self.assertTrue(caught.exception.final_write)
+        def expire(data):
+            nonlocal now
+            now = 3.0
+            raise socket.timeout()
+        sock.send.side_effect = expire
+        with self.assertRaises(DeadlineExceeded) as caught, deadline.phase("upload"):
+            U._send_chat_body(sock, b"last", deadline, 10, 60, {})
+        self.assertEqual(caught.exception.stage, "upload")
+        self.assertEqual(sock.settimeout.call_args.args[0], 3)
 
     def test_partial_response_headers(self):
         def partial(sock, stopped):

@@ -73,6 +73,7 @@ import ca_activity
 import ca_account_snapshot
 import ca_codearts
 import ca_deadline
+import ca_images
 import ca_protocol
 import ca_webtools
 import ca_stream
@@ -4509,15 +4510,15 @@ def _codearts_extra(payload, cred=None, *, deadline=None):
             effort_allowed = ca_codearts.refresh_thinking_strengths(
                 cred[0], cred[1], cred[2],
                 ca_codearts.resolve_model(str(payload.get("model") or "")),
-                **deadline_kw)
+                allow_stale=True, **deadline_kw)
         except ca_deadline.DeadlineExceeded:
             raise
         except Exception:              # noqa: BLE001 —— 档位表失败不拦请求
             effort_allowed = None
-        # 模型真值（input/output 上限）顺路刷一次（TTL 1h，写回
-        # BUILTIN_MODEL_LIMITS；失败保留旧值）—— 上游上新模型不用等手表。
+        # 目录过期时先用上次结果，冷启动仍在当前预算内取数。
         try:
-            ca_codearts.refresh_model_limits(cred[0], cred[1], cred[2], **deadline_kw)
+            ca_codearts.refresh_model_limits(cred[0], cred[1], cred[2],
+                                             allow_stale=True, **deadline_kw)
         except ca_deadline.DeadlineExceeded:
             raise
         except Exception:              # noqa: BLE001 —— 刷新失败不拦请求
@@ -4690,9 +4691,14 @@ def _note_vision_rejection(model, code, detail):
 #: **判视觉能力别用小图**：曾用 16×16 PNG 测 glm-5.3-flash 得到 "White"，
 #: 误判它不能读图；换 32×32 准确答 "Blue"。小图 / 紧 max_tokens 下的错误答案
 #: 是观测噪声，不是能力证据。
+#: 26.12.200 的 multimodalModels 还包括 glm-5.3-flash。清单只表明支持图片，
+#: 不代表转写优先级；保留已有顺序，只在目录明确支持时补充该候选。
 CODEARTS_VISION_DESCRIBERS = ("deepseek-v4.1-flash-1017",
                               "kimi-k3",
                               "kimi-k3.1-pro")
+
+#: 大图尝试压缩为 WebP（需可选的 Pillow）；关闭或无法压缩时始终保留原图。
+VISION_COMPRESS = ca_env.flag("CODEARTS_VISION_COMPRESS", True)
 
 #: 转写的提示词。照抄官方那句「结构化描述、包含所有视觉细节」，但补了中文场景
 #: 常见的几项（代码截图、UI 布局、报错文本）—— 码道上用户贴图十有八九是这些。
@@ -4730,21 +4736,7 @@ def _image_urls_in(messages):
         for part in content:
             if not isinstance(part, dict):
                 continue
-            url = ""
-            if isinstance(part.get("image_url"), dict):
-                url = str(part["image_url"].get("url") or "")
-            elif part.get("type") in ("image", "input_image"):
-                # Anthropic 形状可能已经转过，也可能是裸 url。
-                if isinstance(part.get("source"), dict):
-                    src = part["source"]
-                    media = str(src.get("media_type") or "image/png")
-                    data = src.get("data") or ""
-                    if data:
-                        url = "data:%s;base64,%s" % (media, data)
-                    elif src.get("url"):
-                        url = str(src["url"])
-                elif part.get("image_url"):
-                    url = str(part["image_url"])
+            url = ca_images.image_url(part) or ""
             if url and url not in seen:
                 seen.add(url)
                 urls.append(url)
@@ -4827,30 +4819,75 @@ def _describe_image(model, image_url, timeout=None):
     return described, ""
 
 
-def _describe_images(messages, timeout=None):
-    """把消息里所有图片转成文字描述。返回 (描述列表, 错误列表)。
-
-    多张图按出现顺序编号描述，主模型靠编号区分「第一张 / 第二张」。
-    """
-    urls = _image_urls_in(messages)
-    if not urls:
-        return [], []
-    described, failures = [], []
-    for idx, url in enumerate(urls, 1):
-        text, err = "", ""
-        used = ""
-        # 按顺序试每个 VLM：kimi-k2.6-vl 优先，挂了再退 Qwen3-VL-235B。
+def _describe_images_by_url(messages, timeout=None):
+    """Return successful descriptions keyed by the exact URL sent to VLM."""
+    described, failures = {}, []
+    for idx, url in enumerate(_image_urls_in(messages), 1):
+        text, err, used = "", "", ""
         for candidate in CODEARTS_VISION_DESCRIBERS:
             text, err = _describe_image(candidate, url, timeout=timeout)
             if text:
                 used = candidate
                 break
         if text:
-            described.append("【图 %d｜由 %s 转写】\n%s"
-                             % (idx, used, text))
+            described[url] = "【图 %d｜由 %s 转写】\n%s" % (idx, used, text)
         else:
             failures.append("图 %d 转写失败：%s" % (idx, err or "unknown"))
     return described, failures
+
+
+def _describe_images(messages, timeout=None):
+    """把消息里所有图片转成文字描述。返回 (描述列表, 错误列表)。"""
+    by_url, failures = _describe_images_by_url(messages, timeout=timeout)
+    return list(by_url.values()), failures
+
+
+def _replace_inline_images(messages, replacements):
+    """Apply URL replacements while preserving each part's surrounding shape."""
+    if not replacements or not isinstance(messages, list):
+        return 0
+    changed = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        parts = []
+        for part in msg["content"]:
+            old = ca_images.image_url(part)
+            new = replacements.get(old)
+            if not new:
+                parts.append(part)
+                continue
+            updated = dict(part)
+            image_url = updated.get("image_url")
+            if isinstance(image_url, dict):
+                image_url = dict(image_url)
+                image_url["url"] = new
+                updated["image_url"] = image_url
+            elif isinstance(updated.get("source"), dict):
+                source = dict(updated["source"])
+                if source.get("data") is not None:
+                    header, encoded = new.split(",", 1)
+                    source["media_type"] = header[5:].split(";")[0]
+                    source["data"] = encoded
+                else:
+                    source["url"] = new
+                updated["source"] = source
+            elif part.get("type") == "input_image" and "url" in updated:
+                updated["url"] = new
+            else:
+                updated["image_url"] = {"url": new}
+            parts.append(updated)
+            changed += 1
+        msg["content"] = parts
+    return changed
+
+
+def _prepare_inline_images(messages, *, transcribe):
+    if not VISION_COMPRESS or not _payload_has_image(messages):
+        return 0
+    urls = _image_urls_in(messages)
+    replacements = ca_images.prepare(urls, transcribe=transcribe, preserve=set())
+    return _replace_inline_images(messages, replacements)
 
 
 def _transcribe_images_for(model, messages):
@@ -4867,19 +4904,16 @@ def _transcribe_images_for(model, messages):
     返回的 failures 非空时，调用方要把「哪些图没转成」告诉用户 —— 静默少一张
     图比整个请求失败更难查：用户会以为模型「没看懂」，其实是根本没收到。
     """
-    if not messages or _codearts_vision_capable(model) is not False:
+    if not messages or not _payload_has_image(messages):
+        return 0, []
+    if _codearts_vision_capable(model) is not False:
         # 模型自己能读图（或能力未知）：原样放行，不动 messages。
         return 0, []
-    urls = _image_urls_in(messages)
-    if not urls:
-        return 0, []
-    described, failures = _describe_images(messages)
+    described, failures = _describe_images_by_url(messages)
     if not described and failures:
         # 一张都没转成：交给调用方回 400，别把图悄悄删掉再发请求。
         return 0, failures
-    # 按顺序把每处图片分片替换成对应的描述。多图用同样的顺序配描述，
-    # 编号由 _describe_images 保证（都是按 messages 里出现顺序）。
-    queue = list(described)
+    # 按原始 URL 查描述，避免首张图失败或重复图片导致后续分片错配。
     replaced = 0
     for msg in messages:
         if not isinstance(msg, dict):
@@ -4895,7 +4929,8 @@ def _transcribe_images_for(model, messages):
             if not is_image:
                 new_parts.append(part)
                 continue
-            text = queue.pop(0) if queue else ""
+            url = ca_images.image_url(part)
+            text = described.get(url, "")
             if text:
                 new_parts.append({"type": "text", "text": text})
                 replaced += 1
@@ -5286,6 +5321,132 @@ def _codearts_open_budget_for(payload, messages):
                1.0 + float(size) / CODEARTS_LARGE_BODY_BYTES)
     return (min(CODEARTS_OPEN_BUDGET * mult, CODEARTS_OPEN_BUDGET_CEILING),
             size)
+
+
+def _codearts_400_shape(payload, messages, max_tokens):
+    """只统计发给上游的结构。固定字段、整数值，不序列化消息或工具。"""
+    stats = dict(max_tokens=max_tokens if type(max_tokens) is int else 0,
+                 msgs=len(messages), system=0, user=0, assistant=0, tool=0, other=0,
+                 chars=0, parts=0, images=0, reasoning_chars=0, bad_content=0,
+                 tools=0, bad_tools=0, bad_schema=0, tool_choice=int("tool_choice" in payload),
+                 calls=0, bad_calls=0, missing_call_id=0, duplicate_call_id=0,
+                 missing_result_id=0, duplicate_result_id=0, paired=0,
+                 unmatched_calls=0, orphan_results=0, arg_chars=0, max_arg_chars=0,
+                 args_missing=0, args_non_string=0, args_empty=0, args_invalid_json=0,
+                 args_non_object=0, args_unchecked=0)
+
+    def function(item):
+        fn = item.get("function") if isinstance(item, dict) else None
+        return fn if isinstance(fn, dict) else {}
+
+    def malformed(item, fn):
+        name = fn.get("name")
+        return not isinstance(name, str) or not name.strip() or item.get("type") != "function"
+
+    tools = payload.get("tools", [])
+    if not isinstance(tools, list):
+        stats["bad_tools"] += 1
+        tools = []
+    stats["tools"] = len(tools)
+    for tool in tools:
+        fn = function(tool)
+        if malformed(tool, fn):
+            stats["bad_tools"] += 1
+        if "parameters" in fn and not isinstance(fn["parameters"], dict):
+            stats["bad_schema"] += 1
+
+    # 只在紧跟 assistant 的连续 tool 块内配对；并行结果可乱序，不能重复消费。
+    pending, seen_calls, seen_results = set(), set(), set()
+    remaining = 256 * 1024  # 参数 JSON 检查设总上限，大文件只取长度。
+    for msg in messages:
+        if not isinstance(msg, dict):
+            msg = {}
+        role = msg.get("role")
+        stats[role if role in ("system", "user", "assistant", "tool") else "other"] += 1
+        if role != "tool":
+            pending.clear()
+        else:
+            ref = msg.get("tool_call_id")
+            if not isinstance(ref, str) or not ref.strip():
+                stats["missing_result_id"] += 1
+            else:
+                stats["duplicate_result_id"] += int(ref in seen_results)
+                seen_results.add(ref)
+                if ref in pending:
+                    pending.remove(ref)
+                    stats["paired"] += 1
+
+        content = msg.get("content")
+        if isinstance(content, str):
+            stats["chars"] += len(content)
+        elif isinstance(content, list):
+            stats["parts"] += len(content)
+            for part in content:
+                if not isinstance(part, dict):
+                    stats["bad_content"] += 1
+                    continue
+                if part.get("type") in ("image_url", "input_image", "image"):
+                    stats["images"] += 1
+                if isinstance(part.get("text"), str):
+                    stats["chars"] += len(part["text"])
+        elif content is not None or not msg.get("tool_calls"):
+            stats["bad_content"] += 1
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str):
+            stats["reasoning_chars"] += len(reasoning)
+
+        calls = msg.get("tool_calls", [])
+        if not isinstance(calls, list):
+            stats["bad_calls"] += 1
+            continue
+        for call in calls:
+            stats["calls"] += 1
+            ref = call.get("id") if isinstance(call, dict) else None
+            if not isinstance(ref, str) or not ref.strip():
+                stats["missing_call_id"] += 1
+            else:
+                stats["duplicate_call_id"] += int(ref in seen_calls)
+                seen_calls.add(ref)
+                if role == "assistant":
+                    pending.add(ref)
+            fn = function(call)
+            if role != "assistant" or malformed(call, fn):
+                stats["bad_calls"] += 1
+            if "arguments" not in fn:
+                stats["args_missing"] += 1
+                continue
+            args = fn["arguments"]
+            if not isinstance(args, str):
+                stats["args_non_string"] += 1
+                continue
+            size = len(args)
+            stats["arg_chars"] += size
+            stats["max_arg_chars"] = max(stats["max_arg_chars"], size)
+            if size > min(65536, remaining):
+                stats["args_unchecked"] += 1
+                continue
+            remaining -= size
+            if not args.strip():
+                stats["args_empty"] += 1
+                continue
+            try:
+                if not isinstance(json.loads(args), dict):
+                    stats["args_non_object"] += 1
+            except (ValueError, RecursionError):
+                stats["args_invalid_json"] += 1
+    stats["unmatched_calls"] = stats["calls"] - stats["paired"]
+    stats["orphan_results"] = stats["tool"] - stats["paired"]
+    return stats
+
+
+def _log_codearts_400(source, payload, messages, max_tokens):
+    # 诊断失败不能覆盖原错误，异常文本也可能含有请求内容。
+    try:
+        stats = _codearts_400_shape(payload, messages, max_tokens)
+        log("codearts 400 request shape: source=%s %s" % (
+            source, " ".join("%s=%d" % item for item in stats.items())))
+    except Exception:
+        pass
 
 
 def _codearts_request_shape(payload, messages, max_tokens):
@@ -10314,6 +10475,9 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if deadline.first_frame_at is not None:
                 outcome = "streamed"
+            for seq, upload in enumerate(deadline.uploads, 1):
+                log("codearts chat upload: seq=%d %s" % (
+                    seq, " ".join("%s=%d" % item for item in upload.items())))
             log("codearts stream timing: model=%s outcome=%s phase=%s attempts=%d %s"
                 % (model, outcome, stage or "-", deadline.attempts,
                    " ".join("%s=%d" % item for item in deadline.summary().items())))
@@ -10527,6 +10691,11 @@ class Handler(BaseHTTPRequestHandler):
                 log("codearts credit failover: model=%s acct=%.8s" % (model, account_label or ""))
                 continue
             retryable = last_exc is not None or ca_stream.retryable(status, text)
+            write_error = getattr(last_exc, "reason", None)
+            if isinstance(write_error, ca_upstream_pool.UploadTimeout):
+                # TLS may already have sent the final record. Only allow one
+                # budgeted retry when some suffix definitely hasn't been sent.
+                retryable = not write_error.final_write and attempt == 0
             if last_exc is None and status in (401, 403):
                 # 见上一条注释（聚合路径同口径）：凭据失效冷却与「这一条要不要
                 # 重试」是两件事。401 不可重试，但那个号必须被晾起来，否则
@@ -10629,13 +10798,16 @@ class Handler(BaseHTTPRequestHandler):
                          "upstream_error"), None
 
         code, detail = _codearts_error_detail_with_quota(text)
-        log("codearts request shape on failure: model=%s %s"
-            % (model, _codearts_request_shape(payload, messages, max_tokens)))
         # 记账必须和回给客户端的状态码同源：以前这里写死 502，而
         # _codearts_fail 会按表把 APIG.0203 映射成 504 —— gw.log 与
         # usage.jsonl 记 502、客户端收 504，同一个失败两个答案。
         st, _et = ca_stream.fail_spec(status, code, detail, anthropic)
-        dump_failed_request(payload, messages, max_tokens)
+        if st == 400:
+            _log_codearts_400("http", payload, messages, max_tokens)
+        else:
+            log("codearts request shape on failure: model=%s %s"
+                % (model, _codearts_request_shape(payload, messages, max_tokens)))
+            dump_failed_request(payload, messages, max_tokens)
         _note_vision_rejection(model, code, detail)
         record_error(model, st, ("%s %s" % (code, detail))[:200],
                      elapsed_ms=elapsed_ms, account=account_label,
@@ -10773,11 +10945,6 @@ class Handler(BaseHTTPRequestHandler):
 
             account_label = lease.account_label
             account_key = lease.account_key
-            # 成功的请求以前不留形状，出问题时无从对比「同样 30KB 上下文，
-            # 为什么这次过了、那次没过」。一行一次，和 chat done 同量级。
-            log("chat stream open: model=%s acct=%s %s"
-                % (model, account_label,
-                   _codearts_request_shape(payload, messages, max_tokens)))
             # 断流时把「已经收了多少字节、断之前静默了多久、心跳有没有真
             # 发出去、socket 拿没拿到」一起打出来 —— 这四项能区分「上游好好的
             # 被中间层掐了」「上游自己回收了会话」和「我们根本没在续期」。
@@ -10922,12 +11089,13 @@ class Handler(BaseHTTPRequestHandler):
         # 面板「首字」「速度」两列就永远是「—」。
         ttft_ms = int((t_first - t_start) * 1000) if t_first is not None else None
         gen_ms = (elapsed_ms - ttft_ms) if ttft_ms is not None else None
-        if not headers_sent:
-            # 一帧有效数据都没接到（上游连上就断、或上来就是一个错误帧）：
-            # 头还没发出去，能回干净的错误码让客户端按正常失败重试 ——
-            # 比「200 + 半截流」诚实得多。
+        if not headers_sent or frame_err:
             reason = frame_err or truncated or "upstream returned no frames"
             code, err_type = ca_stream.frame_status(reason)
+            if frame_err and code == 400:
+                _log_codearts_400("sse", payload, messages, max_tokens)
+        if not headers_sent:
+            # 首帧前还能回干净的 HTTP 错误。
             record_error(model, code, reason[:200], elapsed_ms=elapsed_ms,
                          account=account_label, key=self._key_id())
             return self._error(code, "codearts error: %s" % reason, err_type)
@@ -10943,9 +11111,8 @@ class Handler(BaseHTTPRequestHandler):
             #
             # 状态码仍过 `frame_status` 那张表：真被限流（1041 / 811xx）就该让
             # 客户端看到 429，而不是一个笼统的 502。
-            code, err_type = ca_stream.frame_status(frame_err)
             partial = bool(content_parts or reasoning_parts)
-            if partial:
+            if partial and code != 400:
                 # 断在半路：和断流一样留一份请求形状，否则这条失败无从归因。
                 dump_failed_request(payload, messages, max_tokens)
             # 一次失败只写一行：usage 跟着 record_error 落，别在下面再
@@ -10992,6 +11159,13 @@ class Handler(BaseHTTPRequestHandler):
             # 白等一段它完全不关心的收尾时间。
             done_lease.release_slot()
 
+        # 收流后才确定没有 SSE 400，保留成功样本原有的形状字段供对照。
+        try:
+            log("chat stream open: model=%s acct=%s %s"
+                % (model, account_label,
+                   _codearts_request_shape(payload, messages, max_tokens)))
+        except Exception:
+            pass
         try:
             record_usage(model, usage, stream=True, elapsed_ms=elapsed_ms,
                          ttft_ms=ttft_ms, gen_ms=gen_ms,
@@ -11005,6 +11179,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_codearts_chat(self, payload):
         """把一个 OpenAI 形状的请求转发给码道，再把结果转回 OpenAI 形状。"""
+        _prepare_inline_images(payload.get("messages"), transcribe=False)
         # 主模型读不了图就先转写（与官方 ImageAnalyzePlugin 同构）。必须在下面
         # 的 _codearts_vision_error 之前做：转写成功后 messages 里已经没有图片
         # 分片，那道「不支持视觉」的拦截自然不会再触发。
@@ -11112,6 +11287,7 @@ class Handler(BaseHTTPRequestHandler):
         翻译在进站时由 responses_to_chat() 完成；这里只负责把码道的
         chat-completions 结果转回 Responses 的 JSON / 事件流。
         """
+        _prepare_inline_images(chat_req.get("messages"), transcribe=False)
         # 主模型读不了图就先转写（与 chat / messages 两个入口同口径）。
         _transcribed, _vfail = _transcribe_images_for(
             chat_req.get("model"), chat_req.get("messages"))
@@ -11231,8 +11407,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses_codearts_sse(self, chat_req, custom_names, request_meta,
                                namespace_map, model, messages, deadline):
+        max_tokens = _codearts_max_tokens(chat_req)
         error, lease = self._codearts_open_lease(
-            chat_req, model, messages, _codearts_max_tokens(chat_req), deadline=deadline)
+            chat_req, model, messages, max_tokens, deadline=deadline)
         if error is not None:
             return error
         if lease is None:
@@ -11245,6 +11422,8 @@ class Handler(BaseHTTPRequestHandler):
             "namespace_map": namespace_map,
             "base_body": chat_req,
             "base_messages": chat_req.get("messages"),
+            "upstream_messages": messages,
+            "upstream_max_tokens": max_tokens,
         }
         tap = {"usage": None, "error": ""}
         # 断流归因（silent_s / bytes / pings）：另外两个入口原来不传 stats，
@@ -11415,9 +11594,13 @@ class Handler(BaseHTTPRequestHandler):
         elapsed_ms = int((time.time() - lease.started_at) * 1000)
         usage = (tap or {}).get("usage") or (holder or {}).get("usage") or {}
         status, err_type = ca_stream.frame_status(message)
-        log("responses/codearts failed: model=%s %s" % (model, str(message)[:160]))
-        dump_failed_request(holder.get("base_body") or {},
-                            (holder or {}).get("base_messages") or [], 0)
+        if status == 400 and error_code == "upstream_error_frame":
+            _log_codearts_400("sse", holder.get("base_body") or {},
+                              holder.get("upstream_messages", []), holder.get("upstream_max_tokens", 0))
+        else:
+            log("responses/codearts failed: model=%s %s" % (model, str(message)[:160]))
+            dump_failed_request(holder.get("base_body") or {},
+                                (holder or {}).get("base_messages") or [], 0)
         record_error(model, status, str(message)[:200], elapsed_ms=elapsed_ms,
                      account=lease.account_label, usage=usage, stream=True,
                      outcome="upstream_aborted", key=self._key_id())
@@ -11453,6 +11636,7 @@ class Handler(BaseHTTPRequestHandler):
         def anthropic_error(code, message, err_type=None):
             return self._anthropic_error(code, message, err_type)
 
+        _prepare_inline_images(chat_req.get("messages"), transcribe=False)
         # 主模型读不了图就先转写（与 chat / responses 两个入口同口径）。
         _transcribed, _vfail = _transcribe_images_for(
             chat_req.get("model"), chat_req.get("messages"))
@@ -11564,8 +11748,9 @@ class Handler(BaseHTTPRequestHandler):
                 anthropic_error, model, deadline, exc, anthropic=True)
 
     def _messages_codearts_sse(self, chat_req, anthropic_error, model, messages, deadline):
+        max_tokens = _codearts_max_tokens(chat_req)
         error, lease = self._codearts_open_lease(
-            chat_req, model, messages, _codearts_max_tokens(chat_req),
+            chat_req, model, messages, max_tokens,
             fail=anthropic_error, anthropic=True, deadline=deadline)
         if error is not None:
             return error
@@ -11609,12 +11794,14 @@ class Handler(BaseHTTPRequestHandler):
             except ca_stream.UpstreamErrorFrame as exc:
                 # 上游在流里给了错误帧。翻译器会照正常终态补 message_stop，
                 # 客户端于是把半截回答当完整结果。这里接管，发 event: error。
-                log("messages/codearts error frame: model=%s %s"
-                    % (model, exc.message[:160]))
-                dump_failed_request(chat_req, messages,
-                                    _codearts_max_tokens(chat_req))
                 status, err_type = ca_stream.frame_status(exc.message,
                                                           anthropic=True)
+                if status == 400:
+                    _log_codearts_400("sse", chat_req, messages, max_tokens)
+                else:
+                    log("messages/codearts error frame: model=%s %s"
+                        % (model, exc.message[:160]))
+                    dump_failed_request(chat_req, messages, max_tokens)
                 record_error(model, status, exc.message[:200],
                              elapsed_ms=int((time.time() - lease.started_at) * 1000),
                              account=lease.account_label,

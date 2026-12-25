@@ -8,7 +8,7 @@
   </a>
 </p>
 
-- **开箱即用**：纯 Python 标准库，零第三方依赖；`start-codearts-hub.bat` / `.command` / `.sh` 双击即启；
+- **开箱即用**：运行只需 Python 标准库；可选安装 Pillow 以尝试压缩较大的内嵌图片，缺少 Pillow 时原图照常发送；`start-codearts-hub.bat` / `.command` / `.sh` 双击即启；
 - **单一上游**：只对接华为云码道（`snap-access.cn-north-4.myhuaweicloud.com`），账号、限额与用量都按这一个出口记账；
 - **三种协议**：`/v1/chat/completions`、`/v1/responses`（Codex）、`/v1/messages`（Claude Code / Anthropic SDK，面板开关，默认关闭）；
 - **模型清单自动跟进**：`/v1/models` 只列**可用**的模型，带上下文窗口、最大输出、思考档位与视觉能力；清单不是写死的白名单——每小时从上游 `/v1/model/builtin` 收 `enable=true` 的新模型，上游上新不用改代码；
@@ -71,7 +71,7 @@ python tests/run_all.py            # 全部套件
 python tests/run_all.py realm      # 只跑名字里含 realm 的
 ```
 
-- **114 个套件：91 个 Python + 23 个 JS**；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
+- **115 个套件：92 个 Python + 23 个 JS**；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
 - 面板页的源码按域拆在 `dashboard_src/`（11 个片段：样式 / i18n / 面板脚本
   按域 4 段 / 数据看板页等），`dashboard.html` 由
   `python scripts/build_dashboard.py` 纯拼接生成（无模板、无压缩、无依赖）；
@@ -256,8 +256,17 @@ export ANTHROPIC_AUTH_TOKEN="你在看板设置中添加的 API Key"
 > 写入和响应头仍各有单次超时，且首帧前不得超过剩余总预算。`codearts stream timing` 日志按请求 ID
 > 记录各阶段耗时和尝试次数，便于分辨上传慢、响应头慢和首帧慢。该截止从调度开始，不含前置图片转写。
 
+流式推理发送请求体时，连续 **60 秒**没有写入进度就丢弃连接。`CODEARTS_CHAT_UPLOAD_STALL=0`
+可关闭这项保护。持续写入仍受单次写入总时限和首帧预算约束。首次发送超时且确认还有一部分未尝试发送时，
+预算允许才重试一次。最后一段写入超时不会自动重发。
+
+`codearts chat upload` 为每次推理 POST 单独记录连接是否复用（`reused`）、实际请求体大小（`body_bytes`）、
+本地 socket 已接受的字节数（`sent_bytes`）、请求体写入耗时（`body_ms`）、最长无进度间隔（`max_gap_ms`）
+是否触发停滞保护（`stalled`）、响应头等待时间（`headers_ms`）和收到的 HTTP 状态码（`status`）。
+未进入的阶段不填耗时。本地写入完成不能证明上游已经收齐。原 `upload_ms` 仍包含心跳等辅助请求。
+
 **图片怎么处理**：主模型不支持视觉时，网关**不让这次请求失败**，而是先用视觉模型把图转成
-文字描述再发（`deepseek-v4.1-flash` 优先，失败依次退 `kimi-k3` / `kimi-k3.1-pro`）。这与官方客户端完全同构——
+文字描述再发（`deepseek-v4.1-flash-1017` 优先，失败依次退 `kimi-k3` / `kimi-k3.1-pro`）。较大的内嵌 PNG/JPEG/WebP 也会尝试压成 WebP；压缩不可用或无收益时保留原图。这与官方客户端完全同构——
 逆向确认 CodeArts Agent 的 kernel 在图片进入上下文之前就把它整个替换成
 `[Image: analyzed by VLM, see results below]`，主模型从头到尾只读文字。所以
 `glm-5.3` / `deepseek` 这类 `supports_images=false` 的模型照样能「看图」，只是多花一次

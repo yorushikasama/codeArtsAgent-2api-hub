@@ -512,7 +512,7 @@ check("没要求时 extra 只剩官方镜像的 user_prompt（2026-10-24 起）"
 # 官方白名单就是 (high, max)，直接按这个 prime 缓存（refresh 的键是
 # resolve_model 归一后的大写名）。
 _saved_strengths = dict(C._THINKING_STRENGTHS)
-C._THINKING_STRENGTHS["GLM-5.2"] = (time.time() + 3600.0, ("high", "max"))
+C._THINKING_STRENGTHS["GLM-5.2"] = (time.time() + 3600.0, ("high", "max"), True)
 try:
     _run_with({"model": "glm-5.2", "reasoning_effort": "high"})
     _rec = _seen.get("usage_kwargs") or {}

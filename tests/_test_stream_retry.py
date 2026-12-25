@@ -1523,6 +1523,43 @@ finally:
     _VRT.clear()
     _VRT.update(_saved_vrt)
 
+# ---- 多图转写按原 URL 对应，失败和重复图片不造成错位 ----
+_orig_capable = P._codearts_vision_capable
+_orig_describers = P.CODEARTS_VISION_DESCRIBERS
+_orig_describe_by_url = P._describe_image
+try:
+    P._codearts_vision_capable = lambda _model: False
+    P.CODEARTS_VISION_DESCRIBERS = ("vlm-a", "vlm-b")
+    _u1, _u2 = "https://img.invalid/one", "https://img.invalid/two"
+    _multi = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": _u1}},
+        {"type": "image_url", "image_url": {"url": _u2}},
+        {"type": "image_url", "image_url": {"url": _u2}}]}]
+    _seen = []
+    def _partial_describe(model, url, timeout=None):
+        _seen.append((model, url))
+        if url == _u1:
+            return "", "first image failed"
+        return "second image description", ""
+    P._describe_image = _partial_describe
+    _count, _failures = P._transcribe_images_for("plain-model", _multi)
+    _parts = _multi[0]["content"]
+    check("转写：首图失败不会把后图描述分配给首图",
+          _count == 2 and "失败" in _parts[0]["text"]
+          and "second image description" in _parts[1]["text"],
+          (_count, _parts))
+    check("转写：重复 URL 共享一次 VLM 结果且位置一致",
+          _parts[1]["text"] == _parts[2]["text"]
+          and sum(url == _u2 for _model, url in _seen) == 1,
+          (_parts, _seen))
+    check("转写：纯文本不查询视觉能力目录",
+          P._transcribe_images_for("plain-model", [
+              {"role": "user", "content": "hello"}]) == (0, []), None)
+finally:
+    P._codearts_vision_capable = _orig_capable
+    P.CODEARTS_VISION_DESCRIBERS = _orig_describers
+    P._describe_image = _orig_describe_by_url
+
 # ---- refresh_model_limits 必须真正收 supports_images ----
 # 逆向确认这个字段就在 gpts.models[].model_parameters 里，和 input_length /
 # max_tokens 同一层；以前只取后两个，把能力标签整条丢掉了。

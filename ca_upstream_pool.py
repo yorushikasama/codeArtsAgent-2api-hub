@@ -690,8 +690,55 @@ def _io_phase(deadline, name):
         deadline.check()
 
 
+class UploadTimeout(TimeoutError):
+    """Body write timed out. The last TLS write may have reached the peer."""
+
+    def __init__(self, stalled, final_write):
+        self.final_write = final_write
+        super().__init__("chat upload stalled" if stalled else "chat write timeout")
+
+
+def _send_chat_body(sock, body, deadline, write_timeout, stall_timeout, stats):
+    """Count bytes accepted by send(), not bytes acknowledged by the peer."""
+    data = memoryview(body)
+    started = progress = time.monotonic()
+    end = started + write_timeout
+    sent = 0
+    longest = 0.0
+    try:
+        while sent < len(data):
+            # One TLS record per write. send() can accept less than requested.
+            stop = min(sent + 16384, len(data))
+            now = time.monotonic()
+            idle_end = progress + stall_timeout if stall_timeout else end
+            stalled = idle_end < end
+            left = min(end, idle_end) - now
+            if left <= 0:
+                deadline.check()
+                stats["stalled"] = int(stalled)
+                raise UploadTimeout(stalled, False)
+            sock.settimeout(deadline.limit(left))
+            try:
+                count = sock.send(data[sent:stop])
+            except (socket.timeout, TimeoutError) as exc:
+                # If the shared deadline won, report that instead of a stall.
+                deadline.settle()
+                stats["stalled"] = int(stalled)
+                raise UploadTimeout(stalled, stop == len(data)) from exc
+            if not count:
+                raise BrokenPipeError("socket closed during chat upload")
+            sent += count
+            now = time.monotonic()
+            longest = max(longest, now - progress)
+            progress = now
+    finally:
+        now = time.monotonic()
+        stats.update(sent_bytes=sent, body_ms=round((now - started) * 1000),
+                     max_gap_ms=round(max(longest, now - progress) * 1000))
+
+
 def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
-              deadline, write_timeout, read_timeout, pool):
+              deadline, write_timeout, read_timeout, pool, upload_stall=None):
     """在 conn 上完成一次请求/响应交换，返回挂好归还语义的响应对象。
 
     失败时抛：
@@ -735,8 +782,20 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
             with _io_phase(deadline, "upload"):
                 if lease is not None:
                     conn.sock.settimeout(deadline.limit(write_timeout))
-                conn.request(method, selector, req.data, headers,
-                             encode_chunked=req.has_header("Transfer-encoding"))
+                if upload_stall is None:
+                    conn.request(method, selector, req.data, headers,
+                                 encode_chunked=req.has_header("Transfer-encoding"))
+                else:
+                    # Keep http.client's framing and header order. Only the signed
+                    # bytes move to a separate send loop; never use HTTP chunking.
+                    stats = dict(attempt=deadline.attempts, reused=int(reused),
+                                 body_bytes=len(req.data), sent_bytes=0, stalled=0)
+                    deadline.uploads.append(stats)
+                    headers.pop("Content-Length", None)
+                    headers = {"Content-Length": str(len(req.data)), **headers}
+                    conn.request(method, selector, headers=headers)
+                    _send_chat_body(conn.sock, req.data, deadline, write_timeout,
+                                    upload_stall, stats)
         except DeadlineExceeded:
             raise
         except OSError as err:
@@ -752,7 +811,15 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
                 if lease is not None:
                     sock = conn.sock
                     sock.settimeout(deadline.limit(read_timeout))
-                resp = conn.getresponse()
+                if upload_stall is None:
+                    resp = conn.getresponse()
+                else:
+                    started = time.monotonic()
+                    try:
+                        resp = conn.getresponse()
+                        stats["status"] = resp.status
+                    finally:
+                        stats["headers_ms"] = round((time.monotonic() - started) * 1000)
                 if lease is not None:
                     # After headers, use the ordinary per-read timeout. The
                     # raw lease still enforces the aggregate cap until finish().
@@ -817,7 +884,8 @@ def egress_key(url, proxy=""):
         pass
     return (scheme, host, port, proxy_raw)
 
-def urlopen(req, timeout=30, proxy="", *, deadline=None, write_timeout=None):
+def urlopen(req, timeout=30, proxy="", *, deadline=None, write_timeout=None,
+            upload_stall=None):
     """连接池版 urlopen。签名与 ca_accounts.urlopen 一致。
 
     失败语义与 urllib 对齐：HTTP >= 400 抛 HTTPError（body 已读好，挂在 BytesIO
@@ -830,6 +898,10 @@ def urlopen(req, timeout=30, proxy="", *, deadline=None, write_timeout=None):
     或重复工具调用；一旦读到响应（哪怕一个字节）或请求已完整发出后对端仍活着，
     失败就不再重试，交给上层原有的重试语义。
     """
+    if upload_stall is not None and (
+            deadline is None or req.get_method() != "POST" or
+            not isinstance(req.data, bytes) or req.has_header("Transfer-encoding")):
+        raise ValueError("upload tracking requires a bounded, fixed-length POST")
     scheme, host, port, selector = _target_parts(req.full_url)
     proxy_raw = str(proxy or "").strip()
     # 系统旁路清单命中时按直连处理（键也回到直连的池）——与 urllib 一致。
@@ -860,7 +932,7 @@ def urlopen(req, timeout=30, proxy="", *, deadline=None, write_timeout=None):
     while True:
         try:
             resp = _exchange(conn, req, selector, scheme, proxy_info, key, reused,
-                             deadline, write_timeout, timeout, pool)
+                             deadline, write_timeout, timeout, pool, upload_stall)
         except _StaleConnection as stale:
             _POOL.discard(conn)
             if reused and replayable and not retried:
